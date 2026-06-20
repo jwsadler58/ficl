@@ -1008,9 +1008,11 @@
         VM_OP_CASES_IP(OP_DONE) \
         VM_OP_CASES_FLIT(OP_DONE) \
         VM_OP_CASES_STEP_BREAK(OP_DONE) \
+        case FICL_OP_CALL: \
+            break; /* fall through to CALL path */ \
         default: \
-            assert(opcode == FICL_OP_CALL); /* only CALL may reach here */ \
-            break; \
+            assert(!"unexpected opcode in inner loop"); \
+            FICL_UNREACHABLE(); \
     }
 
 static char digits[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";

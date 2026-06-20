@@ -424,6 +424,14 @@ static_assert(sizeof(FICL_INT) == sizeof(void *), "FICL_INT must match pointer s
 static_assert(sizeof(FICL_UNS) == sizeof(void *), "FICL_UNS must match pointer size");
 static_assert((-1 >> 1) == -1, "arithmetic right shift required for BC_IMM");
 
+/* FICL_UNREACHABLE() — hint to the compiler that a code path cannot be reached.
+** Used in switch default clauses to suppress bounds checks on jump tables. */
+#if defined(__GNUC__) || defined(__clang__)
+    #define FICL_UNREACHABLE() __builtin_unreachable()
+#else
+    #define FICL_UNREACHABLE() ((void)0)
+#endif
+
 #if FICL_WANT_FLOAT
     /*
     ** FICL_FLOAT is auto-sized to match pointer size by default.
