@@ -327,7 +327,7 @@ void *ficlRealloc(void *p, size_t size)
 *******************  Linux  P O R T   B E G I N S   H E R E ******************** Skip Carter, March 1998
 */
 
-#if defined(linux) || defined(riscos) || defined(_WIN64)
+#if defined(linux) || defined(__linux__) || defined(riscos) || defined(_WIN64)
 
 #if ! PORTABLE_LONGMULDIV
 
@@ -390,7 +390,7 @@ void *ficlRealloc(void *p, size_t size)
     return realloc(p, size);
 }
 
-#endif /* linux */
+#endif /* linux / __linux__ */
 
 
 /*

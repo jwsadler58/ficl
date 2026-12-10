@@ -48,6 +48,8 @@
 #if !defined (__DPMATH_H__)
 #define __DPMATH_H__
 
+#include <string.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -67,10 +69,13 @@ UNS16   dpmUMod(DPUNS *pUD, UNS16 base);
 void    dpmUnitTest(void);
 
 #define dpmExtendI(idp) (idp).hi = ((idp).lo < 0) ? -1L : 0
-#define dpmCastIU(idp) (*(DPUNS *)(&(idp)))
-#define dpmCastUI(udp) (*(DPINT *)(&(udp)))
-#define dpmCastQRIU(iqr) (*(UNSQR *)(&(iqr)))
-#define dpmCastQRUI(uqr) (*(INTQR *)(&(uqr)))
+/* Type-pun helpers: reinterpret signed<->unsigned for identical struct layouts.
+** *(TypeB *)(&x) violates C11 strict-aliasing rules (UB); memcpy is the
+** portable idiom. All three targets optimize it to a register move at -O2. */
+static inline DPUNS dpmCastIU (DPINT  idp) { DPUNS r; memcpy(&r, &idp, sizeof r); return r; }
+static inline DPINT dpmCastUI (DPUNS  udp) { DPINT r; memcpy(&r, &udp, sizeof r); return r; }
+static inline UNSQR dpmCastQRIU(INTQR iqr) { UNSQR r; memcpy(&r, &iqr, sizeof r); return r; }
+static inline INTQR dpmCastQRUI(UNSQR uqr) { INTQR r; memcpy(&r, &uqr, sizeof r); return r; }
 
 #define CELL_HI_BIT ((FICL_UNS)1 << (CELL_BITS-1))
 

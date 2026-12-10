@@ -1030,7 +1030,10 @@ void dictCompileWordRef(FICL_DICT *dp, FICL_SYSTEM *pSys, FICL_WORD *pFW)
     case FICL_OP_FCONSTANT:
         /* float value doesn't fit in the 56-bit immediate field: use 2-cell FLIT */
         dictAppendCell(dp, (CELL){.u = BC_MAKE(FICL_OP_FLIT, 0)});
-        dictAppendFloat(dp, *(FICL_FLOAT *)pFW->param);
+        /* *(FICL_FLOAT *)pFW->param violates strict-aliasing; memcpy is the portable idiom */
+        FICL_FLOAT fval;
+        memcpy(&fval, pFW->param, sizeof(FICL_FLOAT));
+        dictAppendFloat(dp, fval);
         break;
 #endif
 
