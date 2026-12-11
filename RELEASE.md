@@ -1,6 +1,6 @@
 # Ficl 3.07 Release Notes
 
-**Release Date:** TBD
+**Release Date:** 11 Dec 2026
 
 Ficl now compiles colon definitions to a compact bytecode format. Each compiled
 cell holds an 8-bit opcode plus a signed immediate operand, so branches, small
