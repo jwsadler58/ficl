@@ -2554,10 +2554,10 @@ thing</dd>
 
 <dd>
 <code>get   (  inst class -- x ) </code>Fetch the pointer's
-referent 2byte</dd>
+referent 4byte</dd>
 
 <dd>
-<code>set   ( x inst class -- )</code> Store 2byte x at the pointer
+<code>set   ( x inst class -- )</code> Store 4byte x at the pointer
 address</dd>
 
 <dt>
@@ -2634,7 +2634,7 @@ More detail:
 </p>
 <ul>
 <li>
-If compiling and local variable support is enabled, attempt to find the token in the local
+If compiling (and local variables are enabled) attempt to find the token in the local
 variable dictionary. If found, execute the token's compilation semantics and return
 </li>
 <li>
@@ -2647,7 +2647,11 @@ attempt to match the beginning of the token to the list of known prefixes. If th
 execute the associated prefix method.
 </li>
 <li>
-Attempt to convert the token to a number in the present <code>BASE</code>. If successful, push the
+Attempt to convert the token to an integer in the current <code>BASE</code>. If successful, push the
+value onto the stack if interpreting, compile it if compiling. Return
+</li>
+<li>
+Attempt to convert the token to floating point. If successful, push the
 value onto the stack if interpreting, compile it if compiling. Return
 </li>
 <li>
@@ -2689,7 +2693,7 @@ typedef int (*FICL_PARSE_STEP)(FICL_VM *pVM, STRINGINFO si);
 <p>
 Upon entry to the parse step, <code>si</code> points to the incoming token. The parse step
 must return <code>FICL_TRUE</code> if it succeeds in matching the token, and
-<code>FICL_TRUE</code> otherwise. If it succeeds in matching a token, the parse step
+<code>FICL_FALSE</code> otherwise. If it succeeds in matching a token, the parse step
 applies semantics to it before returning. See <code>ficlParseNumber()</code> in words.c for
 an example.
 </p>
