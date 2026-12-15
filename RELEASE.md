@@ -1,3 +1,25 @@
+# Ficl 3.071 Release Notes
+
+**Release Date:** 15 Dec 2026
+
+A small update to 3.07 that adds user breakpoints to the debugger.
+
+## Debugger
+* New `B` command toggles a breakpoint at the current instruction; `C` clears
+  all breakpoints. `G` now runs to the next breakpoint
+* Instructions with a breakpoint are marked with `*` in listings
+* The step prompt shows the next instruction with its decoded operand
+  (e.g. `next: lit 7`, `next: branch0 ->+5`)
+* The debug session ends automatically when the debugged word returns, on `Q`,
+  or when an error resets the VM; all breakpoints are discarded
+* `FORGET` and `MARKER` clear breakpoints in the code they remove
+
+## Upgrading
+* C code only: `FICL_SYSTEM.bpStep` is replaced by the breakpoint table
+  `bpTable` (slot 0 is the step breakpoint)
+
+---
+
 # Ficl 3.07 Release Notes
 
 **Release Date:** 11 Dec 2026
@@ -77,5 +99,5 @@ Special thanks to:
 
 ## Links
 
-- Git Tag: `ficl307`
-- Previous Release: `ficl3065` (Version 3.065)
+- Git Tag: `ficl3071`
+- Previous Release: `ficl307`
