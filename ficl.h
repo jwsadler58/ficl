@@ -895,6 +895,10 @@ void ficlListParseSteps(FICL_VM *pVM);
 ** address - location of the breakpoint; NULL when the breakpoint is empty
 ** origCell - the original bytecode cell that was replaced by FICL_OP_STEP_BREAK;
 **            restored when the breakpoint fires or is cleared
+** Breakpoints live in a growable table in FICL_SYSTEM (see tools.c).
+** Slot 0 is reserved for the debugger's step breakpoint; user breakpoints
+** use slots 1 and up. A patched cell holds BC_MAKE(FICL_OP_STEP_BREAK, slot)
+** so the handler can find its record.
 */
 typedef struct FICL_BREAKPOINT
 {
@@ -976,7 +980,12 @@ struct ficl_system
     CELL *pMarkLocals;
 #endif
 
-    FICL_BREAKPOINT bpStep; /* debugger support - see tools.c */
+    FICL_BREAKPOINT *bpTable;   /* debugger breakpoints, slot 0 = step - see tools.c */
+    int              nBP;       /* number of slots in bpTable */
+    FICL_VM   *pDebugVM;        /* VM that owns the debug session, NULL if none */
+    IPTYPE     debugReturn;     /* real return address of the debugged word */
+    FICL_WORD *pDebugEnd;       /* (debug-end) sentinel word */
+    CELL       pDebugEndCode[2];/* 2-cell CALL stub that runs pDebugEnd */
 };
 
 struct ficl_system_info
@@ -1154,6 +1163,7 @@ void       parseStepParen(FICL_VM *pVM);
 ** From tools.c
 */
 bool       isAFiclWord(FICL_DICT *pd, FICL_WORD *pFW);
+void       ficlDebugQuit(FICL_VM *pVM);
 
 /*
 ** The following supports SEE and the debugger.

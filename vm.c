@@ -993,6 +993,7 @@
         pVM->pStack->sp = dataTop; \
         pVM->ip = ip; \
         IF_FLOAT(pVM->fStack->sp = floatTop;) \
+        pVM->runningWord = pVM->pSys->pStepBreak; \
         pVM->pSys->pStepBreak->code(pVM); \
         ip = pVM->ip; \
         dataTop = pVM->pStack->sp; \
@@ -1517,6 +1518,8 @@ void vmPopTib(FICL_VM *pVM, TIB *pTib)
 **************************************************************************/
 void vmQuit(FICL_VM *pVM)
 {
+    if (pVM->pSys)                      /* not yet set while vmCreate resets */
+        ficlDebugQuit(pVM);
     stackReset(pVM->rStack);
     pVM->fRestart    = false;
     pVM->ip          = NULL;

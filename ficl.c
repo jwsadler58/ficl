@@ -711,6 +711,9 @@ void ficlTermSystem(FICL_SYSTEM *pSys)
         vmDelete(pVM);
     }
 
+    if (pSys->bpTable)
+        ficlFree(pSys->bpTable);
+
     ficlFree(pSys);
     pSys = NULL;
     return;

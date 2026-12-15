@@ -2822,21 +2822,32 @@ then type:
 <code>debug-xt   ( xt -- )</code>
 <p>The debugger invokes <code>see</code> on the word, printing a crude source
 listing, then stops at the first instruction of the definition. There are
-four (case insensitive) commands you can use from here onwards:</p>
+eight (case insensitive) commands you can use from here onwards:</p>
 
 <dl>
+<dt>B (breakpoint)</dt>
+<dd>Toggle a breakpoint at the current instruction. Whenever that instruction
+runs again during the debug session, the debugger stops there and reports the
+breakpoint's number. Press B again while stopped on it to clear it. Breakpoints
+last only for the current debug session. <code>FORGET</code> and <code>MARKER</code>
+clear breakpoints in the code they remove. Instructions marked with
+<code>*</code> in a listing have a breakpoint set.</dd>
+
+<dt>C (clear)</dt>
+<dd>Clear all breakpoints</dd>
+
 <dt>I (step in)</dt>
 <dd>If the next instruction is a colon defintion or does> word, steps into
 that word's code. If the word is a primitive, simply executes the word.</dd>
 
-<dt>O (step over)</dt>
-<dd>Executes the next instruction in its entirety</dd>
-
 <dt>G (go)</dt>
-<dd>Run the word to completion and exit the debugger</dd>
+<dd>Run until the next breakpoint, or to the end of the word and exit the debugger</dd>
 
 <dt>L (list)</dt>
 <dd>Lists the source code of the word presently being stepped</dd>
+
+<dt>O (step over)</dt>
+<dd>Executes the next instruction in its entirety</dd>
 
 <dt>Q (quit)</dt>
 <dd>Abort the word and exit the debugger, clearing the stack</dd>
@@ -2852,6 +2863,11 @@ x drop 3 \ fix argument on stack
 <dt>Anything else</dt>
 <dd>Prints a list of available debugger commands</dd>
 </dl>
+
+<p>The debug session ends when the word returns (by <code>G</code>, by stepping
+past its end, or by <code>EXIT</code>), when you quit with <code>Q</code>, or when
+an error resets the VM. Ending the session discards all breakpoints, and
+execution continues normally. Only one debug session can be active at a time.</p>
 
 <h3>The on-step event</h3>
 <p>If there is a defined word named <code>on-step</code> when the debugger starts, that
@@ -2883,20 +2899,21 @@ There are two main words that make the debugger go: <code>debug-xt</code> and <c
 checks to see if it is debuggable (not a primitive), sets a breakpoint at its
 first instruction, and runs <code>see</code> on it. To set a breakpoint,
 <code>debug-xt</code>
-replaces the instruction at the breakpoint with the xt of <code>step-break</code>, and
-stores the original instruction and its address in a static breakpoint
-record. To clear the breakpoint, <code>step-break</code> simply replaces the original
+replaces the instruction at the breakpoint with a <code>step-break</code> opcode, and
+stores the original instruction and its address in a breakpoint table owned
+by the system. Slot 0 of the table holds the step breakpoint; user breakpoints
+use slots 1 and up, and the table grows as needed. The patched opcode carries
+its slot number, so <code>step-break</code> can find the record. To clear the breakpoint,
+<code>step-break</code> simply replaces the original
 instruction and adjusts the target virtual machine's instruction pointer
-to run it.
+to run it. A user breakpoint is patched back in once execution moves past it.
+<code>Debug-xt</code> also replaces the word's return address with a sentinel that
+ends the debug session, discarding all breakpoints, when the word returns.
 </p>
 <p><code>Step-break</code> is responsible for processing debugger commands and setting
 breakpoints at subsequent instructions.</p>
 <h3>To Do</h3>
 <ul>
-<li>The debugger needs to exit automatically when it encounters the end of the word
-it was asked to debug. Perhaps this could be a special kind of breakpoint?
-</li>
-<li>Add user-set breakpoints</li>
 <li>Add "step out" command</li>
 </ul>
 

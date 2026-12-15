@@ -62,15 +62,261 @@
 
 
 /**************************************************************************
-                        v m S e t B r e a k
-** Set a breakpoint at the current value of IP by
-** storing that address in a BREAKPOINT record
+**                      Breakpoint table
+** pSys->bpTable holds nBP breakpoint slots. Slot 0 is reserved for the
+** step breakpoint; user breakpoints use slots 1 and up. The table is
+** allocated on first use and doubles when full. Slot numbers are stable
+** because patched cells refer to them, so the table is never compacted.
+** A breakpoint is "armed" when its cell holds BC_MAKE(FICL_OP_STEP_BREAK,
+** slot). A user breakpoint is disarmed only while the debugger is stopped
+** on it; debugArmUser re-arms it once execution has moved past.
+** All breakpoints are discarded when the debug session ends.
 **************************************************************************/
-static void vmSetBreak(FICL_VM *pVM, FICL_BREAKPOINT *pBP)
+#define DEBUG_BP_INITIAL 8      /* initial table size, including the step slot */
+#define DEBUG_BP_STEP    0      /* slot reserved for the step breakpoint */
+
+/*
+** Allocate the breakpoint table if it does not exist yet
+*/
+static void debugInitTable(FICL_VM *pVM)
 {
-    pBP->address      = pVM->ip;
-    pBP->origCell     = *pVM->ip;
-    pVM->ip->u        = (FICL_UNS)FICL_OP_STEP_BREAK;
+    FICL_SYSTEM *pSys = pVM->pSys;
+
+    if (pSys->bpTable)
+        return;
+
+    pSys->bpTable = (FICL_BREAKPOINT *)ficlMalloc(DEBUG_BP_INITIAL * sizeof (FICL_BREAKPOINT));
+    if (pSys->bpTable == NULL)
+        vmThrowErr(pVM, "Error: out of memory for breakpoints");
+
+    memset(pSys->bpTable, 0, DEBUG_BP_INITIAL * sizeof (FICL_BREAKPOINT));
+    pSys->nBP = DEBUG_BP_INITIAL;
+    return;
+}
+
+/*
+** Return the index of a free user slot, growing the table if it is full
+*/
+static int debugAllocSlot(FICL_VM *pVM)
+{
+    FICL_SYSTEM     *pSys = pVM->pSys;
+    FICL_BREAKPOINT *pNew;
+    int nNew;
+    int i;
+
+    debugInitTable(pVM);
+
+    for (i = DEBUG_BP_STEP + 1; i < pSys->nBP; i++)
+    {
+        if (pSys->bpTable[i].address == NULL)
+            return i;
+    }
+
+    nNew = pSys->nBP * 2;
+    pNew = (FICL_BREAKPOINT *)ficlRealloc(pSys->bpTable, nNew * sizeof (FICL_BREAKPOINT));
+    if (pNew == NULL)
+        vmThrowErr(pVM, "Error: out of memory for breakpoints");
+
+    memset(pNew + pSys->nBP, 0, (nNew - pSys->nBP) * sizeof (FICL_BREAKPOINT));
+    i = pSys->nBP;
+    pSys->bpTable = pNew;
+    pSys->nBP = nNew;
+    return i;
+}
+
+/*
+** Return the user slot with a breakpoint at pc, or 0 if there is none
+*/
+static int debugFindUser(FICL_SYSTEM *pSys, CELL *pc)
+{
+    int i;
+
+    for (i = DEBUG_BP_STEP + 1; i < pSys->nBP; i++)
+    {
+        if (pSys->bpTable[i].address == pc)
+            return i;
+    }
+
+    return 0;
+}
+
+/*
+** True if the cell of an occupied slot currently holds its break opcode
+*/
+static bool debugIsArmed(FICL_SYSTEM *pSys, int slot)
+{
+    CELL *pc = (CELL *)pSys->bpTable[slot].address;
+    return pc->u == BC_MAKE(FICL_OP_STEP_BREAK, slot);
+}
+
+/*
+** Patch the break opcode for an occupied slot into its cell
+*/
+static void debugArm(FICL_SYSTEM *pSys, int slot)
+{
+    CELL *pc = (CELL *)pSys->bpTable[slot].address;
+    pc->u = BC_MAKE(FICL_OP_STEP_BREAK, slot);
+    return;
+}
+
+/*
+** Empty a slot, restoring its original cell if it is armed
+*/
+static void debugClearSlot(FICL_SYSTEM *pSys, int slot)
+{
+    FICL_BREAKPOINT *pBP = &pSys->bpTable[slot];
+
+    if (pBP->address == NULL)
+        return;
+
+    if (debugIsArmed(pSys, slot))
+        *(CELL *)pBP->address = pBP->origCell;
+
+    pBP->address = NULL;
+    return;
+}
+
+/*
+** Arm every user breakpoint that is not armed
+*/
+static void debugArmUser(FICL_SYSTEM *pSys)
+{
+    int i;
+
+    for (i = DEBUG_BP_STEP + 1; i < pSys->nBP; i++)
+    {
+        if ((pSys->bpTable[i].address != NULL) && !debugIsArmed(pSys, i))
+            debugArm(pSys, i);
+    }
+
+    return;
+}
+
+/*
+** Set the step breakpoint at pc, replacing any previous one. If a user
+** breakpoint is already at pc, arm it instead: it stops execution there
+** just as the step breakpoint would, and saving its break opcode as the
+** step's original cell would lose the real instruction.
+*/
+static void debugSetStep(FICL_VM *pVM, CELL *pc)
+{
+    FICL_SYSTEM *pSys = pVM->pSys;
+    int slot;
+
+    debugInitTable(pVM);
+    debugClearSlot(pSys, DEBUG_BP_STEP);
+
+    slot = debugFindUser(pSys, pc);
+    if (slot)
+    {
+        if (!debugIsArmed(pSys, slot))
+            debugArm(pSys, slot);
+        return;
+    }
+
+    assert(BC_OP(*pc) != FICL_OP_STEP_BREAK);
+    pSys->bpTable[DEBUG_BP_STEP].address  = pc;
+    pSys->bpTable[DEBUG_BP_STEP].origCell = *pc;
+    debugArm(pSys, DEBUG_BP_STEP);
+    return;
+}
+
+/*
+** Return the instruction cell at pc as it was compiled, looking through
+** a breakpoint if one is armed there
+*/
+static CELL debugOrigCell(FICL_SYSTEM *pSys, CELL *pc)
+{
+    FICL_INT slot = BC_IMM(*pc);
+
+    if ((BC_OP(*pc) == FICL_OP_STEP_BREAK)
+        && (slot >= 0) && (slot < pSys->nBP)
+        && (pSys->bpTable[slot].address == pc))
+    {
+        return pSys->bpTable[slot].origCell;
+    }
+
+    return *pc;
+}
+
+/*
+** Release breakpoints in dictionary space at or above here, which FORGET
+** or MARKER has just reclaimed. The memory is no longer code, so the
+** original cells are not restored.
+*/
+static void debugForget(FICL_SYSTEM *pSys, FICL_DICT *pDict)
+{
+    int i;
+
+    for (i = 0; i < pSys->nBP; i++)
+    {
+        void *addr = pSys->bpTable[i].address;
+        if ((addr != NULL) && dictIncludes(pDict, addr) && ((CELL *)addr >= pDict->here))
+            pSys->bpTable[i].address = NULL;
+    }
+
+    return;
+}
+
+
+/**************************************************************************
+**                      Debug session
+** A session runs from debug-xt until the debugged word returns, the user
+** quits, or an error resets the VM. debug-xt replaces the word's return
+** address with pDebugEndCode, a stub that calls (debug-end). Every way
+** out of the session calls debugEndSession, which discards all
+** breakpoints, so code outside a session is always as compiled.
+**************************************************************************/
+
+/*
+** Discard every breakpoint, restoring patched cells, and end the session
+*/
+static void debugEndSession(FICL_SYSTEM *pSys)
+{
+    int i;
+
+    for (i = 0; i < pSys->nBP; i++)
+        debugClearSlot(pSys, i);
+
+    pSys->pDebugVM = NULL;
+    return;
+}
+
+/*
+** True if a session is active and its sentinel is still on the owner's
+** return stack. A CATCH outside the session can unwind past the sentinel
+** without calling vmQuit, leaving a stale session behind.
+*/
+static bool debugSessionLive(FICL_SYSTEM *pSys)
+{
+    FICL_STACK *pStk;
+    CELL *pc;
+
+    if (pSys->pDebugVM == NULL)
+        return false;
+
+    pStk = pSys->pDebugVM->rStack;
+    for (pc = pStk->base; pc < pStk->sp; pc++)
+    {
+        if (pc->p == (void *)pSys->pDebugEndCode)
+            return true;
+    }
+
+    return false;
+}
+
+
+/**************************************************************************
+                        f i c l D e b u g Q u i t
+** Called by vmQuit: an error, ABORT or QUIT ends any debug session the
+** VM owns, discarding its breakpoints.
+**************************************************************************/
+void ficlDebugQuit(FICL_VM *pVM)
+{
+    if (pVM->pSys->pDebugVM == pVM)
+        debugEndSession(pVM->pSys);
+
+    return;
 }
 
 
@@ -343,14 +589,20 @@ static void seeColon(FICL_VM *pVM, CELL *pc)
     for (;;)
     {
         CELL *pc0    = pc;                      /* start of this instruction */
-        FICL_OPCODE op  = BC_OP(*pc);
-        FICL_INT    imm = BC_IMM(*pc);
+        CELL cell    = debugOrigCell(pVM->pSys, pc);
+        FICL_OPCODE op  = BC_OP(cell);
+        FICL_INT    imm = BC_IMM(cell);
         const BC_ATTR_ENTRY *a = bcAttr(op);
         char *cp = outbuf;
 
         pc++;                                   /* advance past opcode cell  */
 
-        *cp++ = (pc0 == pVM->ip) ? '>' : ' ';
+        if (pc0 == pVM->ip)
+            *cp++ = '>';
+        else if (cell.u != pc0->u)              /* breakpoint armed here     */
+            *cp++ = '*';
+        else
+            *cp++ = ' ';
         cp += snprintf(cp, SNLIMIT, "%3d  %-10s", (int)(pc0 - param0), a->name);
 
         switch (a->fmt)
@@ -527,12 +779,22 @@ static void see(FICL_VM *pVM)
 ** Given an xt of a colon definition or a word defined by DOES>, set the
 ** VM up to debug the word: push IP, set the xt as the next thing to execute,
 ** set a breakpoint at its first instruction, and run to the breakpoint.
+** This starts a debug session that ends when the word returns.
+** Only one session can be active at a time.
 ** Note: the semantics of this word are equivalent to "step in"
 **************************************************************************/
 static void ficlDebugXT(FICL_VM *pVM)
 {
-    FICL_WORD *xt    = (FICL_WORD *)stackPopPtr(pVM->pStack);
-    WORDKIND   wk    = ficlWordClassify(xt);
+    FICL_SYSTEM *pSys = pVM->pSys;
+    FICL_WORD   *xt   = (FICL_WORD *)stackPopPtr(pVM->pStack);
+    WORDKIND     wk   = ficlWordClassify(xt);
+
+    if (debugSessionLive(pSys))
+    {
+        vmTextOut(pVM, "sorry - already debugging", true);
+        return;
+    }
+    debugEndSession(pSys);              /* discard any stale session */
 
     stackPushPtr(pVM->pStack, xt);
     seeXT(pVM);
@@ -542,10 +804,14 @@ static void ficlDebugXT(FICL_VM *pVM)
     case COLON:
     case DOES:
         /*
-        ** Run the colon code and set a breakpoint at the next instruction
+        ** Run the colon code, swap the return address it pushed for the
+        ** session-end sentinel, and set a breakpoint at the next instruction
         */
         vmExecute(pVM, xt);
-        vmSetBreak(pVM, &(pVM->pSys->bpStep));
+        pSys->debugReturn = (IPTYPE)pVM->rStack->sp[-1].p;
+        pVM->rStack->sp[-1].p = pSys->pDebugEndCode;
+        pSys->pDebugVM = pVM;
+        debugSetStep(pVM, pVM->ip);
         break;
 
     default:
@@ -558,24 +824,36 @@ static void ficlDebugXT(FICL_VM *pVM)
 
 
 /**************************************************************************
+                        ( d e b u g - e n d )
+** Reached when the debugged word returns through the sentinel that
+** debug-xt put on the return stack. Ends the session, discarding all
+** breakpoints, and resumes at the word's real return address.
+**************************************************************************/
+static void debugEnd(FICL_VM *pVM)
+{
+    pVM->ip = pVM->pSys->debugReturn;
+    debugEndSession(pVM->pSys);
+
+    return;
+}
+
+
+/**************************************************************************
                         s t e p I n
 ** FICL
 ** Execute the next instruction, stepping into it if it's a colon definition
 ** or a does> word. This is the easy kind of step.
+** Re-arms a user breakpoint at the instruction just executed.
+** Stepping past the end of the debugged word reaches the session-end
+** sentinel; no breakpoint is set there, so the sentinel runs and ends
+** the session.
 **************************************************************************/
 static void stepIn(FICL_VM *pVM)
 {
-    /*
-    ** Do one step of the inner loop
-    */
-    {
-        vmStep(pVM);
-    }
-
-    /*
-    ** Now set a breakpoint at the next instruction
-    */
-    vmSetBreak(pVM, &(pVM->pSys->bpStep));
+    vmStep(pVM);
+    debugArmUser(pVM->pSys);
+    if (pVM->ip != pVM->pSys->pDebugEndCode)
+        debugSetStep(pVM, pVM->ip);
 
     return;
 }
@@ -603,6 +881,10 @@ static void stepOver(FICL_VM *pVM)
         kind = ficlWordClassify(pFW);
         next = pVM->ip + 2;
         break;
+    case FICL_OP_COLON:                 /* 1-cell call; imm = dict offset of body */
+        kind = COLON;
+        next = pVM->ip + 1;
+        break;
     case FICL_OP_WIDLIT:
     case FICL_OP_DO:
     case FICL_OP_QDO:
@@ -618,10 +900,13 @@ static void stepOver(FICL_VM *pVM)
 
     if (kind == COLON || kind == DOES)
     {
-        /* Let the colon word run to completion; break at the next instruction. */
-        pVM->pSys->bpStep.address  = next;
-        pVM->pSys->bpStep.origCell = *next;
-        next->u = (FICL_UNS)FICL_OP_STEP_BREAK;
+        /*
+        ** Enter the word, re-arm any user breakpoint on the call, and let
+        ** the word run to completion; break at the next instruction.
+        */
+        vmStep(pVM);
+        debugArmUser(pVM->pSys);
+        debugSetStep(pVM, next);
     }
     else
     {
@@ -636,20 +921,24 @@ static void stepOver(FICL_VM *pVM)
                         s t e p - b r e a k
 ** FICL
 ** Handles breakpoints for stepped execution.
-** Upon entry, bpStep contains the address and replaced instruction
-** of the current breakpoint.
-** Clear the breakpoint
+** Upon entry, IP points just past the patched cell, whose immediate field
+** holds the slot of the breakpoint that fired.
+** Restore the original cell and clear the step breakpoint (any hit ends
+** the current step). A user breakpoint stays in the table and is re-armed
+** once execution moves past it.
 ** Get a command from the console.
 ** i (step in) - execute the current instruction and set a new breakpoint
 **    at the IP
 ** o (step over) - execute the current instruction to completion and set
 **    a new breakpoint at the IP
-** g (go) - execute the current instruction and exit
+** g (go) - run to the next breakpoint or the end of the word
 ** q (quit) - abort current word
-** b (toggle breakpoint)
+** b (toggle a user breakpoint at the current instruction)
+** c (clear all user breakpoints)
 **************************************************************************/
 static void stepBreak(FICL_VM *pVM)
 {
+    FICL_SYSTEM *pSys = pVM->pSys;
     STRINGINFO si;
     FICL_WORD *pFW;
     FICL_WORD *pOnStep;
@@ -657,13 +946,45 @@ static void stepBreak(FICL_VM *pVM)
 
     if (!pVM->fRestart)
     {
-        assert(pVM->pSys->bpStep.address);
+        CELL    *pc   = (CELL *)pVM->ip - 1;
+        FICL_INT slot = BC_IMM(*pc);
+
+        if ((BC_OP(*pc) != FICL_OP_STEP_BREAK)
+            || (slot < 0) || (slot >= pSys->nBP)
+            || (pSys->bpTable[slot].address != pc))
+        {
+            vmThrowErr(pVM, "Error: step-break - no breakpoint here");
+        }
+
         /*
         ** Restore the original instruction cell and rewind IP so the
         ** restored instruction executes next.
         */
-        *(CELL *)(pVM->pSys->bpStep.address) = pVM->pSys->bpStep.origCell;
-        pVM->ip = (IPTYPE)(pVM->pSys->bpStep.address);
+        *pc = pSys->bpTable[slot].origCell;
+        pVM->ip = pc;
+
+        if (!debugSessionLive(pSys))
+        {
+            /* Stale session: discard it and carry on as if nothing were here */
+            debugEndSession(pSys);
+            return;
+        }
+
+        if (pVM != pSys->pDebugVM)
+        {
+            /* Another VM ran into the session's code: run the instruction and re-patch */
+            vmStep(pVM);
+            debugArm(pSys, (int)slot);
+            return;
+        }
+
+        debugClearSlot(pSys, DEBUG_BP_STEP);
+
+        if (slot != DEBUG_BP_STEP)
+        {
+            snprintf(outbuf, sizeof(outbuf), "breakpoint %d", (int)slot);
+            vmTextOut(pVM, outbuf, true);
+        }
 
         /*
         ** If there's an onStep, do it
@@ -677,12 +998,12 @@ static void stepBreak(FICL_VM *pVM)
         ** at the breakpoint address is the opcode cell; if it is FICL_OP_CALL
         ** the word pointer lives in the following cell.
         */
-        pFW = ((BC_OP(pVM->pSys->bpStep.origCell) == FICL_OP_CALL))
+        pFW = ((BC_OP(*pVM->ip) == FICL_OP_CALL))
               ? (FICL_WORD *)(pVM->ip[1].p) : NULL;
         if (pFW)
             snprintf(outbuf, sizeof(outbuf), "next: %.*s", pFW->nName, pFW->name);
         else
-            snprintf(outbuf, sizeof(outbuf), "next: opcode 0x%02x", BC_OP(pVM->pSys->bpStep.origCell));
+            snprintf(outbuf, sizeof(outbuf), "next: opcode 0x%02x", BC_OP(*pVM->ip));
 #if 0
         if (isPrimitive(pFW))
         {
@@ -706,7 +1027,56 @@ static void stepBreak(FICL_VM *pVM)
     }
     else if (!strincmp(si.cp, "g", si.count))
     {
+        /* Run the current instruction first so a user breakpoint here can be re-armed */
+        vmStep(pVM);
+        debugArmUser(pSys);
         return;
+    }
+    else if (!strincmp(si.cp, "b", si.count))
+    {
+        CELL *pc = (CELL *)pVM->ip;
+        int slot = debugFindUser(pSys, pc);
+
+        if (slot)
+        {
+            debugClearSlot(pSys, slot);
+            snprintf(outbuf, sizeof(outbuf), "breakpoint %d cleared", slot);
+        }
+        else if (!dictIncludes(vmGetDict(pVM), pc))
+        {
+            snprintf(outbuf, sizeof(outbuf), "sorry - can't set a breakpoint here");
+        }
+        else
+        {
+            /* Not armed yet: it is armed once execution moves past it */
+            slot = debugAllocSlot(pVM);
+            pSys->bpTable[slot].address  = pc;
+            pSys->bpTable[slot].origCell = *pc;
+            snprintf(outbuf, sizeof(outbuf), "breakpoint %d set", slot);
+        }
+
+        vmTextOut(pVM, outbuf, true);
+        debugPrompt(pVM);
+        vmThrow(pVM, VM_RESTART);
+    }
+    else if (!strincmp(si.cp, "c", si.count))
+    {
+        int nCleared = 0;
+        int i;
+
+        for (i = DEBUG_BP_STEP + 1; i < pSys->nBP; i++)
+        {
+            if (pSys->bpTable[i].address != NULL)
+            {
+                debugClearSlot(pSys, i);
+                nCleared++;
+            }
+        }
+
+        snprintf(outbuf, sizeof(outbuf), "%d breakpoints cleared", nCleared);
+        vmTextOut(pVM, outbuf, true);
+        debugPrompt(pVM);
+        vmThrow(pVM, VM_RESTART);
     }
     else if (!strincmp(si.cp, "l", si.count))
     {
@@ -729,6 +1099,7 @@ static void stepBreak(FICL_VM *pVM)
     }
     else if (!strincmp(si.cp, "q", si.count))
     {
+        /* The abort resets the VM, which ends the session */
         vmTextOut(pVM, FICL_PROMPT, false);
         vmThrow(pVM, VM_ABORT);
     }
@@ -757,7 +1128,9 @@ static void stepBreak(FICL_VM *pVM)
     {
         vmTextOut(pVM, "i -- step In", true);
         vmTextOut(pVM, "o -- step Over", true);
-        vmTextOut(pVM, "g -- Go (execute to completion)", true);
+        vmTextOut(pVM, "g -- Go (run to the next breakpoint or the end of the word)", true);
+        vmTextOut(pVM, "b -- toggle Breakpoint at the current instruction", true);
+        vmTextOut(pVM, "c -- Clear all breakpoints", true);
         vmTextOut(pVM, "l -- List source code", true);
         vmTextOut(pVM, "q -- Quit (stop debugging and abort)", true);
         vmTextOut(pVM, "x -- eXecute the rest of the line as ficl words", true);
@@ -868,6 +1241,7 @@ static void forgetWid(FICL_VM *pVM)
 
     pHash = (FICL_HASH *)stackPopPtr(pVM->pStack);
     hashForget(pHash, pDict->here);
+    debugForget(pVM->pSys, pDict);
 
     return;
 }
@@ -895,6 +1269,7 @@ static void forget(FICL_VM *pVM)
     where = ((FICL_WORD *)stackPopPtr(pVM->pStack))->name;
     hashForget(pHash, where);
     pDict->here = PTRtoCELL where;
+    debugForget(pVM->pSys, pDict);
 
     return;
 }
@@ -1130,6 +1505,10 @@ void ficlCompileTools(FICL_SYSTEM *pSys)
                                                     FW_DEFAULT);
     pSys->pStepBreak =
     dictAppendWord(dp, "step-break",stepBreak,      FW_DEFAULT);
+    pSys->pDebugEnd =
+    dictAppendWord(dp, "(debug-end)",debugEnd,      FW_DEFAULT);
+    pSys->pDebugEndCode[0].u = BC_MAKE(FICL_OP_CALL, 0);
+    pSys->pDebugEndCode[1].p = pSys->pDebugEnd;
     dictAppendWord(dp, "forget-wid",forgetWid,      FW_DEFAULT);
     dictAppendWord(dp, "see-xt",    seeXT,          FW_DEFAULT);
     dictAppendWord(dp, ">buf",      toBuf,          FW_DEFAULT);

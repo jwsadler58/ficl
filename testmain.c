@@ -1170,6 +1170,475 @@ void buildTestInterface(FICL_SYSTEM *pSys)
     }
 #endif /* FICL_WANT_INTERRUPT */
 
+    /*
+    ** Debugger breakpoint tests. Each session feeds one line at a time to
+    ** ficlExec, as a user at the console would, and captures the output.
+    */
+    static char   dbgOut[8192];
+    static size_t dbgLen;
+
+    /* dbgCapture - OUTFUNC that appends text to dbgOut */
+    static void dbgCapture(FICL_VM *pVM, const char *text, bool fNewline)
+    {
+        size_t room;
+        size_t n    = text ? strlen(text) : 0;
+
+        (void)pVM;
+        if (dbgLen + 2 > sizeof(dbgOut))
+            return;
+        room = sizeof(dbgOut) - dbgLen - 2;
+        if (n > room)
+            n = room;
+        memcpy(dbgOut + dbgLen, text, n);
+        dbgLen += n;
+        if (fNewline)
+            dbgOut[dbgLen++] = '\n';
+        dbgOut[dbgLen] = '\0';
+    }
+
+    /* dbgNewVM - create a system and a VM whose output goes to dbgOut */
+    static FICL_VM *dbgNewVM(FICL_SYSTEM **ppSys)
+    {
+        FICL_VM *pVM;
+
+        *ppSys = ficlInitSystem(20000);
+        pVM = ficlNewVM(*ppSys);
+        vmSetTextOut(pVM, dbgCapture);
+        dbgLen = 0;
+        dbgOut[0] = '\0';
+        return pVM;
+    }
+
+    /* dbgScript - feed each newline-separated line to ficlExec; return the last result */
+    static int dbgScript(FICL_VM *pVM, const char *script)
+    {
+        int ret = VM_OUTOFTEXT;
+
+        while (*script)
+        {
+            const char *eol = strchr(script, '\n');
+            size_t len = eol ? (size_t)(eol - script) : strlen(script);
+
+            ret = ficlExecC(pVM, script, (FICL_INT)len);
+            script += len;
+            if (*script == '\n')
+                script++;
+        }
+
+        return ret;
+    }
+
+    /* dbgIsArmed - true if pc holds the break opcode for slot */
+    static bool dbgIsArmed(CELL *pc, int slot)
+    {
+        return pc->u == BC_MAKE(FICL_OP_STEP_BREAK, slot);
+    }
+
+    /* dbgSessionOver - assert no session is active and no breakpoint remains */
+    static void dbgSessionOver(FICL_SYSTEM *pSys)
+    {
+        int i;
+
+        TEST_ASSERT_TRUE_MESSAGE(pSys->pDebugVM == NULL, "session should have ended");
+        for (i = 0; i < pSys->nBP; i++)
+        {
+            TEST_ASSERT_TRUE_MESSAGE(pSys->bpTable[i].address == NULL, "breakpoints should be discarded");
+        }
+    }
+
+    /* debugUserBreakTest - b sets a breakpoint that fires on g, and b clears it */
+    static void debugUserBreakTest(void)
+    {
+        FICL_SYSTEM *pSys;
+        FICL_VM *pVM = dbgNewVM(&pSys);
+        CELL *barBody;
+
+        /* bar compiles to: 0 lit 1, 1 ;  foo calls bar twice */
+        dbgScript(pVM, ": bar 1 ;\n: foo bar bar ;");
+        barBody = ficlLookup(pSys, "bar")->param;
+
+        dbgScript(pVM, "' foo debug-xt\ni\nb");          /* breakpoint 1 on bar's lit 1 */
+        TEST_ASSERT_TRUE_MESSAGE(strstr(dbgOut, "breakpoint 1 set") != NULL, "b should report slot 1");
+        TEST_ASSERT_EQUAL_INT(8, pSys->nBP);
+        TEST_ASSERT_TRUE(pSys->bpTable[1].address == &barBody[0]);
+
+        /* Go: the first bar finishes and the second call stops at the breakpoint */
+        dbgLen = 0;
+        dbgScript(pVM, "g");
+        TEST_ASSERT_TRUE_MESSAGE(strstr(dbgOut, "breakpoint 1") != NULL, "breakpoint 1 should fire");
+        TEST_ASSERT_TRUE_MESSAGE(pVM->ip == &barBody[0], "should stop in the second call to bar");
+        TEST_ASSERT_EQUAL_INT(1, stackDepth(pVM->pStack));
+        TEST_ASSERT_TRUE_MESSAGE(!dbgIsArmed(&barBody[0], 1), "disarmed while stopped on it");
+
+        /* Toggle it off while stopped on it */
+        dbgLen = 0;
+        dbgScript(pVM, "b");
+        TEST_ASSERT_TRUE(strstr(dbgOut, "breakpoint 1 cleared") != NULL);
+        TEST_ASSERT_TRUE(pSys->bpTable[1].address == NULL);
+
+        dbgScript(pVM, "g");
+        dbgSessionOver(pSys);
+        TEST_ASSERT_EQUAL_INT(2, stackDepth(pVM->pStack));
+
+        ficlTermSystem(pSys);
+    }
+
+    /* debugStepOntoUserBreakTest - a step landing on a user breakpoint must not overwrite it */
+    static void debugStepOntoUserBreakTest(void)
+    {
+        FICL_SYSTEM *pSys;
+        FICL_VM *pVM = dbgNewVM(&pSys);
+        CELL *barBody;
+        CELL orig[4];
+
+        /* bar compiles to: 0 lit 1, 1 lit 2, 2 +, 3 ;  foo calls bar twice */
+        dbgScript(pVM, ": bar 1 2 + ;\n: foo bar bar ;");
+        barBody = ficlLookup(pSys, "bar")->param;
+        memcpy(orig, barBody, sizeof(orig));
+
+        dbgScript(pVM, "' foo debug-xt\ni\ni\ni\nb");    /* breakpoint 1 on bar's + */
+        dbgScript(pVM, "i\ni\ni\ni");                    /* +, ;, into bar again, lit 1 */
+
+        dbgLen = 0;
+        dbgScript(pVM, "i");                             /* step from lit 2 onto + */
+        TEST_ASSERT_TRUE_MESSAGE(pSys->bpTable[0].address == NULL, "step slot should defer to the user breakpoint");
+        TEST_ASSERT_TRUE(strstr(dbgOut, "breakpoint 1") != NULL);
+        TEST_ASSERT_TRUE(pVM->ip == &barBody[2]);
+
+        dbgScript(pVM, "g");
+        dbgSessionOver(pSys);
+        TEST_ASSERT_TRUE_MESSAGE(memcmp(orig, barBody, sizeof(orig)) == 0, "original code must survive");
+        TEST_ASSERT_EQUAL_INT(3, stackPopINT(pVM->pStack));
+        TEST_ASSERT_EQUAL_INT(3, stackPopINT(pVM->pStack));
+
+        ficlTermSystem(pSys);
+    }
+
+    /* debugStepOverColonTest - o runs a called colon word to completion */
+    static void debugStepOverColonTest(void)
+    {
+        FICL_SYSTEM *pSys;
+        FICL_VM *pVM = dbgNewVM(&pSys);
+        CELL *fooBody;
+
+        /* foo compiles to: 0 colon bar, 1 lit 2, 2 ; */
+        dbgScript(pVM, ": bar 1 ;\n: foo bar 2 ;");
+        fooBody = ficlLookup(pSys, "foo")->param;
+
+        dbgScript(pVM, "' foo debug-xt\no");
+        TEST_ASSERT_TRUE_MESSAGE(pVM->ip == &fooBody[1], "step should stop at lit 2 in foo");
+        TEST_ASSERT_EQUAL_INT(1, stackDepth(pVM->pStack));
+        TEST_ASSERT_EQUAL_INT(1, stackPopINT(pVM->pStack));
+        stackPushINT(pVM->pStack, 1);
+
+        dbgScript(pVM, "g");
+        TEST_ASSERT_EQUAL_INT(2, stackPopINT(pVM->pStack));
+        TEST_ASSERT_EQUAL_INT(1, stackPopINT(pVM->pStack));
+
+        ficlTermSystem(pSys);
+    }
+
+    /* debugSeeTest - see decodes the original cell under a breakpoint, including ; */
+    static void debugSeeTest(void)
+    {
+        FICL_SYSTEM *pSys;
+        FICL_VM *pVM = dbgNewVM(&pSys);
+
+        /* bar compiles to: 0 lit 1, 1 call . (2 cells), 3 ;  foo calls bar twice */
+        dbgScript(pVM, ": bar 1 . ;\n: foo bar bar ;");
+        dbgScript(pVM, "' foo debug-xt\ni\ni\nb\ni\nb\ni");  /* breakpoints on call and ; */
+
+        dbgLen = 0;
+        dbgScript(pVM, "x see bar");
+        TEST_ASSERT_TRUE_MESSAGE(strstr(dbgOut, "*  1  call      .") != NULL, "call should list with its word");
+        TEST_ASSERT_TRUE_MESSAGE(strstr(dbgOut, "*  3  ;") != NULL, "listing should end at ;");
+        TEST_ASSERT_TRUE(strstr(dbgOut, "?op") == NULL);
+
+        /* After the session, the listing has no breakpoint marks */
+        dbgScript(pVM, "q");
+        dbgLen = 0;
+        dbgScript(pVM, "see bar");
+        TEST_ASSERT_TRUE(strstr(dbgOut, "*") == NULL);
+
+        ficlTermSystem(pSys);
+    }
+
+    /* debugForgetTest - FORGET releases breakpoints in reclaimed code only */
+    static void debugForgetTest(void)
+    {
+        FICL_SYSTEM *pSys;
+        FICL_VM *pVM = dbgNewVM(&pSys);
+        CELL *fooBody;
+
+        /* foo (older) executes bar (newer) through an xt */
+        dbgScript(pVM, ": foo execute 2 ;\n: bar 3 4 + ;");
+        fooBody = ficlLookup(pSys, "foo")->param;
+
+        dbgScript(pVM, "' bar ' foo debug-xt\nb\ni\nb\ni"); /* breakpoint 1 in foo, 2 in bar */
+        TEST_ASSERT_TRUE(pSys->bpTable[2].address != NULL);
+
+        dbgScript(pVM, "x forget bar");
+        TEST_ASSERT_TRUE_MESSAGE(pSys->bpTable[2].address == NULL, "bar's breakpoint should be released");
+        TEST_ASSERT_TRUE_MESSAGE(pSys->bpTable[1].address == &fooBody[0], "foo's breakpoint should remain");
+        TEST_ASSERT_TRUE(dbgIsArmed(&fooBody[0], 1));
+
+        dbgScript(pVM, "g");
+        dbgSessionOver(pSys);
+        TEST_ASSERT_EQUAL_INT(2, stackPopINT(pVM->pStack));
+        TEST_ASSERT_EQUAL_INT(7, stackPopINT(pVM->pStack));
+
+        ficlTermSystem(pSys);
+    }
+
+    /* debugGrowTableTest - more user breakpoints than the initial table holds */
+    static void debugGrowTableTest(void)
+    {
+        FICL_SYSTEM *pSys;
+        FICL_VM *pVM = dbgNewVM(&pSys);
+        CELL *body;
+        CELL orig[11];
+        int i;
+
+        dbgScript(pVM, ": many 1 1 1 1 1 1 1 1 1 1 ;");
+        body = ficlLookup(pSys, "many")->param;
+        memcpy(orig, body, sizeof(orig));
+
+        dbgScript(pVM, "' many debug-xt");
+        for (i = 0; i < 9; i++)
+            dbgScript(pVM, "b\ni");                    /* breakpoint on each of 9 lits */
+
+        TEST_ASSERT_EQUAL_INT(16, pSys->nBP);
+        for (i = 1; i <= 9; i++)
+        {
+            TEST_ASSERT_TRUE(pSys->bpTable[i].address == &body[i - 1]);
+            TEST_ASSERT_TRUE(dbgIsArmed(&body[i - 1], i));
+        }
+
+        dbgScript(pVM, "g");
+        dbgSessionOver(pSys);
+        TEST_ASSERT_TRUE(memcmp(orig, body, sizeof(orig)) == 0);
+        TEST_ASSERT_EQUAL_INT(10, stackDepth(pVM->pStack));
+
+        ficlTermSystem(pSys);
+    }
+
+    /*
+    ** debugSessionEndTest - breakpoints go away when the session ends, however
+    ** it ends: go, stepping past the end, EXIT, quit, or an error. Afterwards
+    ** the code is as compiled and running the word does not stop.
+    */
+    static void debugSessionEndTest(void)
+    {
+        FICL_SYSTEM *pSys;
+        FICL_VM *pVM = dbgNewVM(&pSys);
+        CELL *barBody;
+        CELL *fooBody;
+        CELL *exBody;
+        CELL barOrig[2];
+        CELL fooOrig[4];
+        CELL exOrig[3];
+        int ret;
+        int i;
+
+        /* bar: 0 lit 1, 1 ;   foo: 0 colon bar, 1 colon bar, 2 lit 2, 3 ;   ex: 0 lit 5, 1 exit, 2 lit 6 */
+        dbgScript(pVM, ": bar 1 ;\n: foo bar bar 2 ;\n: ex 5 exit 6 ;");
+        barBody = ficlLookup(pSys, "bar")->param;
+        fooBody = ficlLookup(pSys, "foo")->param;
+        exBody  = ficlLookup(pSys, "ex")->param;
+        memcpy(barOrig, barBody, sizeof(barOrig));
+        memcpy(fooOrig, fooBody, sizeof(fooOrig));
+        memcpy(exOrig,  exBody,  sizeof(exOrig));
+
+        /* 1. go */
+        dbgScript(pVM, "' foo debug-xt\nb\ni\nb\ng");   /* breakpoints at foo[0] and bar[0] */
+        TEST_ASSERT_TRUE_MESSAGE(pSys->pDebugVM == pVM, "g should stop at the breakpoint in bar");
+        dbgScript(pVM, "g");
+        dbgSessionOver(pSys);
+        TEST_ASSERT_TRUE(memcmp(barOrig, barBody, sizeof(barOrig)) == 0);
+        TEST_ASSERT_TRUE(memcmp(fooOrig, fooBody, sizeof(fooOrig)) == 0);
+        stackReset(pVM->pStack);
+
+        /* 2. step past the end */
+        dbgScript(pVM, "' foo debug-xt\nb\ni\nb");
+        for (i = 0; (i < 20) && (pSys->pDebugVM != NULL); i++)
+            dbgScript(pVM, "i");
+        dbgSessionOver(pSys);
+        TEST_ASSERT_TRUE(memcmp(barOrig, barBody, sizeof(barOrig)) == 0);
+        TEST_ASSERT_TRUE(memcmp(fooOrig, fooBody, sizeof(fooOrig)) == 0);
+        TEST_ASSERT_EQUAL_INT(3, stackDepth(pVM->pStack));
+        stackReset(pVM->pStack);
+
+        /* 3. EXIT in the middle of the word */
+        dbgScript(pVM, "' ex debug-xt\nb\ni\ni");
+        dbgSessionOver(pSys);
+        TEST_ASSERT_TRUE(memcmp(exOrig, exBody, sizeof(exOrig)) == 0);
+        TEST_ASSERT_EQUAL_INT(1, stackDepth(pVM->pStack));
+        TEST_ASSERT_EQUAL_INT(5, stackPopINT(pVM->pStack));
+
+        /* 4. quit */
+        dbgScript(pVM, "' foo debug-xt\nb\ni\nb\ni");
+        ret = dbgScript(pVM, "q");
+        TEST_ASSERT_EQUAL_INT(VM_ABORT, ret);
+        dbgSessionOver(pSys);
+        TEST_ASSERT_TRUE(memcmp(barOrig, barBody, sizeof(barOrig)) == 0);
+        TEST_ASSERT_TRUE(memcmp(fooOrig, fooBody, sizeof(fooOrig)) == 0);
+
+        /* 5. an error during the session */
+        dbgScript(pVM, "' foo debug-xt\nb\ni\nb\ni");
+        dbgScript(pVM, "x no-such-word-here");
+        dbgSessionOver(pSys);
+        TEST_ASSERT_TRUE(memcmp(barOrig, barBody, sizeof(barOrig)) == 0);
+        TEST_ASSERT_TRUE(memcmp(fooOrig, fooBody, sizeof(fooOrig)) == 0);
+        stackReset(pVM->pStack);
+
+        /* Running the words now does not stop in the debugger */
+        dbgLen = 0;
+        ret = dbgScript(pVM, "foo ex");
+        TEST_ASSERT_EQUAL_INT(VM_OUTOFTEXT, ret);
+        TEST_ASSERT_TRUE(strstr(dbgOut, "dbg>") == NULL);
+        TEST_ASSERT_EQUAL_INT(4, stackDepth(pVM->pStack));
+
+        ficlTermSystem(pSys);
+    }
+
+    /* debugNestedSessionTest - debug inside a session is refused; the session continues */
+    static void debugNestedSessionTest(void)
+    {
+        FICL_SYSTEM *pSys;
+        FICL_VM *pVM = dbgNewVM(&pSys);
+
+        dbgScript(pVM, ": foo 1 2 + ;");
+        dbgScript(pVM, "' foo debug-xt\ni");
+
+        dbgLen = 0;
+        dbgScript(pVM, "x ' foo debug-xt");
+        TEST_ASSERT_TRUE(strstr(dbgOut, "already debugging") != NULL);
+        TEST_ASSERT_TRUE(pSys->pDebugVM == pVM);
+        TEST_ASSERT_EQUAL_INT(1, stackDepth(pVM->pStack));
+
+        dbgScript(pVM, "g");
+        dbgSessionOver(pSys);
+        TEST_ASSERT_EQUAL_INT(3, stackPopINT(pVM->pStack));
+
+        ficlTermSystem(pSys);
+    }
+
+    /*
+    ** debugStaleSessionTest - a session whose sentinel was unwound without
+    ** vmQuit (as a CATCH outside the session would do) is discarded at the
+    ** next breakpoint hit. The unwind is simulated by resetting the return
+    ** stack and restart state directly.
+    */
+    static void debugStaleSessionTest(void)
+    {
+        FICL_SYSTEM *pSys;
+        FICL_VM *pVM = dbgNewVM(&pSys);
+        CELL *body;
+        CELL orig[4];
+
+        dbgScript(pVM, ": foo 1 2 + ;");
+        body = ficlLookup(pSys, "foo")->param;
+        memcpy(orig, body, sizeof(orig));
+
+        dbgScript(pVM, "' foo debug-xt\ni\nb\ni");     /* breakpoint 1 on lit 2, armed */
+        TEST_ASSERT_TRUE(dbgIsArmed(&body[1], 1));
+
+        stackReset(pVM->rStack);                        /* unwind past the sentinel */
+        stackReset(pVM->pStack);
+        pVM->fRestart = false;
+
+        dbgLen = 0;
+        dbgScript(pVM, "foo");
+        TEST_ASSERT_TRUE_MESSAGE(strstr(dbgOut, "dbg>") == NULL, "stale breakpoint must not stop");
+        dbgSessionOver(pSys);
+        TEST_ASSERT_TRUE(memcmp(orig, body, sizeof(orig)) == 0);
+        TEST_ASSERT_EQUAL_INT(3, stackPopINT(pVM->pStack));
+
+        ficlTermSystem(pSys);
+    }
+
+    /*
+    ** debugOtherVMTest - a VM that does not own the session runs through a
+    ** breakpoint without stopping, and leaves it armed for the owner
+    */
+    static void debugOtherVMTest(void)
+    {
+        FICL_SYSTEM *pSys;
+        FICL_VM *pVM = dbgNewVM(&pSys);
+        FICL_VM *pVM2;
+        CELL *body;
+        CELL orig[4];
+
+        pVM2 = ficlNewVM(pSys);
+        vmSetTextOut(pVM2, dbgCapture);
+
+        /* foo compiles to: 0 lit 1, 1 lit 2, 2 +, 3 ; */
+        dbgScript(pVM, ": foo 1 2 + ;");
+        body = ficlLookup(pSys, "foo")->param;
+        memcpy(orig, body, sizeof(orig));
+
+        /* Owner stops at + with breakpoint 1 armed on lit 2 */
+        dbgScript(pVM, "' foo debug-xt\ni\nb\ni");
+        TEST_ASSERT_TRUE(pVM->ip == &body[2]);
+        TEST_ASSERT_TRUE(dbgIsArmed(&body[1], 1));
+
+        /* The other VM runs foo through the breakpoint */
+        dbgLen = 0;
+        dbgScript(pVM2, "foo");
+        TEST_ASSERT_TRUE_MESSAGE(strstr(dbgOut, "dbg>") == NULL, "other VM must not stop");
+        TEST_ASSERT_EQUAL_INT(1, stackDepth(pVM2->pStack));
+        TEST_ASSERT_EQUAL_INT(3, stackPopINT(pVM2->pStack));
+        TEST_ASSERT_TRUE_MESSAGE(dbgIsArmed(&body[1], 1), "breakpoint should be re-armed");
+        TEST_ASSERT_TRUE_MESSAGE(pSys->pDebugVM == pVM, "owner's session should continue");
+
+        /* The owner finishes its session normally */
+        dbgScript(pVM, "g");
+        dbgSessionOver(pSys);
+        TEST_ASSERT_TRUE(memcmp(orig, body, sizeof(orig)) == 0);
+        TEST_ASSERT_EQUAL_INT(3, stackPopINT(pVM->pStack));
+
+        ficlTermSystem(pSys);
+    }
+
+    /* debugClearAllTest - c clears every user breakpoint; the session continues */
+    static void debugClearAllTest(void)
+    {
+        FICL_SYSTEM *pSys;
+        FICL_VM *pVM = dbgNewVM(&pSys);
+        CELL *body;
+        CELL orig[4];
+        int i;
+
+        /* foo compiles to: 0 lit 1, 1 lit 2, 2 +, 3 ; */
+        dbgScript(pVM, ": foo 1 2 + ;");
+        body = ficlLookup(pSys, "foo")->param;
+        memcpy(orig, body, sizeof(orig));
+
+        /* Breakpoints on lit 1, lit 2 and +; stopped on + */
+        dbgScript(pVM, "' foo debug-xt\nb\ni\nb\ni\nb");
+        TEST_ASSERT_TRUE(dbgIsArmed(&body[0], 1));
+        TEST_ASSERT_TRUE(dbgIsArmed(&body[1], 2));
+
+        dbgLen = 0;
+        dbgScript(pVM, "c");
+        TEST_ASSERT_TRUE(strstr(dbgOut, "3 breakpoints cleared") != NULL);
+        for (i = 1; i < pSys->nBP; i++)
+        {
+            TEST_ASSERT_TRUE(pSys->bpTable[i].address == NULL);
+        }
+        TEST_ASSERT_TRUE(memcmp(orig, body, sizeof(orig)) == 0);
+        TEST_ASSERT_TRUE_MESSAGE(pSys->pDebugVM == pVM, "session should continue");
+
+        /* Nothing left to stop at: go runs to the end */
+        dbgLen = 0;
+        dbgScript(pVM, "g");
+        TEST_ASSERT_TRUE(strstr(dbgOut, "dbg>") == NULL);
+        dbgSessionOver(pSys);
+        TEST_ASSERT_EQUAL_INT(3, stackPopINT(pVM->pStack));
+
+        ficlTermSystem(pSys);
+    }
+
 #endif
 
 int main(int argc, char **argv)
@@ -1213,6 +1682,17 @@ int main(int argc, char **argv)
         RUN_TEST(vmInterruptDoLoopTest);
         RUN_TEST(vmInterruptAckTest);
 #endif
+        RUN_TEST(debugUserBreakTest);
+        RUN_TEST(debugStepOntoUserBreakTest);
+        RUN_TEST(debugStepOverColonTest);
+        RUN_TEST(debugSeeTest);
+        RUN_TEST(debugForgetTest);
+        RUN_TEST(debugGrowTableTest);
+        RUN_TEST(debugSessionEndTest);
+        RUN_TEST(debugNestedSessionTest);
+        RUN_TEST(debugStaleSessionTest);
+        RUN_TEST(debugOtherVMTest);
+        RUN_TEST(debugClearAllTest);
         nTestFails = UNITY_END();
         if (nTestFails > 0)
         {
