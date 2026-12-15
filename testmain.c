@@ -1363,6 +1363,45 @@ void buildTestInterface(FICL_SYSTEM *pSys)
         ficlTermSystem(pSys);
     }
 
+    /* debugNextTest - the step prompt names the next opcode and decodes its operand */
+    static void debugNextTest(void)
+    {
+        FICL_SYSTEM *pSys;
+        FICL_VM *pVM = dbgNewVM(&pSys);
+
+        /* bar compiles to: 0 lit 7, 1 0=, 2 branch0 ->7, 3 s" hi", 5 call type, 7 lit 1, 8 ; */
+        dbgScript(pVM, ": bar 7 0= if s\" hi\" type then 1 ;\n: baz bar ;");
+
+        dbgScript(pVM, "' baz debug-xt");
+        TEST_ASSERT_TRUE_MESSAGE(strstr(dbgOut, "next: colon bar\n") != NULL, "colon call should name its word");
+
+        dbgLen = 0;
+        dbgScript(pVM, "i");
+        TEST_ASSERT_TRUE_MESSAGE(strstr(dbgOut, "next: lit 7\n") != NULL, "lit should show its value");
+
+        dbgLen = 0;
+        dbgScript(pVM, "i");
+        TEST_ASSERT_TRUE_MESSAGE(strstr(dbgOut, "next: 0=\n") != NULL, "plain opcode should show its name only");
+
+        dbgLen = 0;
+        dbgScript(pVM, "i");
+        TEST_ASSERT_TRUE_MESSAGE(strstr(dbgOut, "next: branch0 ->+5\n") != NULL, "branch target should be relative");
+
+        dbgScript(pVM, "x drop -1");                    /* force a true flag so branch0 falls through */
+        dbgLen = 0;
+        dbgScript(pVM, "i");
+        TEST_ASSERT_TRUE_MESSAGE(strstr(dbgOut, "next: s\" \"hi\"\n") != NULL, "string literal should show its text");
+
+        dbgLen = 0;
+        dbgScript(pVM, "i");
+        TEST_ASSERT_TRUE_MESSAGE(strstr(dbgOut, "next: call type\n") != NULL, "call should name its word");
+
+        dbgScript(pVM, "g");
+        dbgSessionOver(pSys);
+
+        ficlTermSystem(pSys);
+    }
+
     /* debugForgetTest - FORGET releases breakpoints in reclaimed code only */
     static void debugForgetTest(void)
     {
@@ -1686,6 +1725,7 @@ int main(int argc, char **argv)
         RUN_TEST(debugStepOntoUserBreakTest);
         RUN_TEST(debugStepOverColonTest);
         RUN_TEST(debugSeeTest);
+        RUN_TEST(debugNextTest);
         RUN_TEST(debugForgetTest);
         RUN_TEST(debugGrowTableTest);
         RUN_TEST(debugSessionEndTest);

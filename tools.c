@@ -576,8 +576,99 @@ static const BC_ATTR_ENTRY *bcAttr(FICL_OPCODE op)
 
 
 /*
+** seeOperand -- formats the operand of the instruction at pc0 into buf
+** and returns the address of the following instruction. Branch and leave
+** targets print as offsets from param0, or relative to pc0 (e.g. ->+3)
+** when param0 is NULL.
+*/
+static CELL *seeOperand(FICL_VM *pVM, CELL *pc0, CELL *param0, char *buf, size_t size)
+{
+    CELL cell    = debugOrigCell(pVM->pSys, pc0);
+    FICL_INT imm = BC_IMM(cell);
+    CELL *pc     = pc0 + 1;                 /* advance past opcode cell  */
+    CELL *base   = param0 ? param0 : pc0;   /* origin for branch targets */
+    const char *fmt = param0 ? "->%d" : "->%+d";
+
+    buf[0] = '\0';
+
+    switch (bcAttr(BC_OP(cell))->fmt)
+    {
+    case BC_FMT_IMM:
+        snprintf(buf, size, PCT_LD, imm);
+        break;
+
+    case BC_FMT_BRANCH:
+        snprintf(buf, size, fmt, (int)(pc - base) + (int)imm);
+        break;
+
+    case BC_FMT_COLON:
+        {
+            /* imm is a dict-relative cell offset; try to find the word */
+            CELL *target = pVM->pSys->dp->dict + imm;
+            FICL_WORD *pw = findEnclosingWord(pVM, target);
+            if (pw)
+                snprintf(buf, size, "%.*s", pw->nName, pw->name);
+            else
+                snprintf(buf, size, "dict+%d", (int)imm);
+        }
+        break;
+
+    case BC_FMT_LEAVE:
+        {
+            CELL *target = (CELL *)(pc++)->p;
+            snprintf(buf, size, param0 ? "leave->%d" : "leave->%+d", (int)(target - base));
+        }
+        break;
+
+    case BC_FMT_WORDPTR:
+    case BC_FMT_DOESPTR:
+        {
+            FICL_WORD *pw = (FICL_WORD *)(pc++)->p;
+            snprintf(buf, size, "%.*s", pw->nName, pw->name);
+        }
+        break;
+
+    case BC_FMT_WIDLIT:
+        snprintf(buf, size, PCT_LD " (0x" PCT_IX ")", pc->i, pc->u);
+        pc++;
+        break;
+
+    case BC_FMT_2LIT:
+        snprintf(buf, size, PCT_LD " " PCT_LD, pc[0].i, pc[1].i);
+        pc += 2;
+        break;
+
+    case BC_FMT_STRINGLIT:
+    case BC_FMT_CSTRINGLIT:
+        {
+            FICL_STRING *sp = (FICL_STRING *)pc;
+            snprintf(buf, size, "\"%.*s\"", sp->count, sp->text);
+            pc = (CELL *)alignPtr(sp->text + sp->count + 1);
+        }
+        break;
+
+    case BC_FMT_FLIT:
+        {
+#if FICL_WANT_FLOAT
+            FICL_FLOAT f;
+            memcpy(&f, pc, sizeof(f));
+            snprintf(buf, size, "%g", (double)f);
+            pc++;
+#endif
+        }
+        break;
+
+    default:
+        break;
+    }
+
+    return pc;
+}
+
+
+/*
 ** seeColon -- walks a colon body and prints a disassembly listing.
-** Uses the BC_ATTR table to decode each bytecode cell.
+** Uses seeOperand to decode each bytecode cell.
 */
 static void seeColon(FICL_VM *pVM, CELL *pc)
 {
@@ -591,11 +682,7 @@ static void seeColon(FICL_VM *pVM, CELL *pc)
         CELL *pc0    = pc;                      /* start of this instruction */
         CELL cell    = debugOrigCell(pVM->pSys, pc);
         FICL_OPCODE op  = BC_OP(cell);
-        FICL_INT    imm = BC_IMM(cell);
-        const BC_ATTR_ENTRY *a = bcAttr(op);
         char *cp = outbuf;
-
-        pc++;                                   /* advance past opcode cell  */
 
         if (pc0 == pVM->ip)
             *cp++ = '>';
@@ -603,78 +690,8 @@ static void seeColon(FICL_VM *pVM, CELL *pc)
             *cp++ = '*';
         else
             *cp++ = ' ';
-        cp += snprintf(cp, SNLIMIT, "%3d  %-10s", (int)(pc0 - param0), a->name);
-
-        switch (a->fmt)
-        {
-        case BC_FMT_IMM:
-            cp += snprintf(cp, SNLIMIT, PCT_LD, imm);
-            break;
-
-        case BC_FMT_BRANCH:
-            cp += snprintf(cp, SNLIMIT, "->%d", (int)(pc - param0) + (int)imm);
-            break;
-
-        case BC_FMT_COLON:
-            {
-                /* imm is a dict-relative cell offset; try to find the word */
-                CELL *target = pVM->pSys->dp->dict + imm;
-                FICL_WORD *pw = findEnclosingWord(pVM, target);
-                if (pw)
-                    cp += snprintf(cp, SNLIMIT, "%.*s", pw->nName, pw->name);
-                else
-                    cp += snprintf(cp, SNLIMIT, "dict+%d", (int)imm);
-            }
-            break;
-
-        case BC_FMT_LEAVE:
-            {
-                CELL *target = (CELL *)(pc++)->p;
-                cp += snprintf(cp, SNLIMIT, "leave->%d", (int)(target - param0));
-            }
-            break;
-
-        case BC_FMT_WORDPTR:
-        case BC_FMT_DOESPTR:
-            {
-                FICL_WORD *pw = (FICL_WORD *)(pc++)->p;
-                cp += snprintf(cp, SNLIMIT, "%.*s", pw->nName, pw->name);
-            }
-            break;
-
-        case BC_FMT_WIDLIT:
-            cp += snprintf(cp, SNLIMIT, PCT_LD " (0x" PCT_IX ")", pc->i, pc->u);
-            pc++;
-            break;
-
-        case BC_FMT_2LIT:
-            cp += snprintf(cp, SNLIMIT, PCT_LD " " PCT_LD, pc[0].i, pc[1].i);
-            pc += 2;
-            break;
-
-        case BC_FMT_STRINGLIT:
-        case BC_FMT_CSTRINGLIT:
-            {
-                FICL_STRING *sp = (FICL_STRING *)pc;
-                cp += snprintf(cp, SNLIMIT, "\"%.*s\"", sp->count, sp->text);
-                pc = (CELL *)alignPtr(sp->text + sp->count + 1);
-            }
-            break;
-
-        case BC_FMT_FLIT:
-            {
-#if FICL_WANT_FLOAT
-                FICL_FLOAT f;
-                memcpy(&f, pc, sizeof(f));
-                cp += snprintf(cp, SNLIMIT, "%g", (double)f);
-                pc++;
-#endif
-            }
-            break;
-
-        default:
-            break;
-        }
+        cp += snprintf(cp, SNLIMIT, "%3d  %-10s", (int)(pc0 - param0), bcAttr(op)->name);
+        pc = seeOperand(pVM, pc0, param0, cp, SNLIMIT);
 
         vmTextOut(pVM, outbuf, true);
 
@@ -940,7 +957,6 @@ static void stepBreak(FICL_VM *pVM)
 {
     FICL_SYSTEM *pSys = pVM->pSys;
     STRINGINFO si;
-    FICL_WORD *pFW;
     FICL_WORD *pOnStep;
     char outbuf[nPAD];
 
@@ -994,22 +1010,17 @@ static void stepBreak(FICL_VM *pVM)
             ficlExecXT(pVM, pOnStep);
 
         /*
-        ** Print the name of the next instruction.  In bytecode mode the cell
-        ** at the breakpoint address is the opcode cell; if it is FICL_OP_CALL
-        ** the word pointer lives in the following cell.
+        ** Print the next instruction: opcode name and decoded operand.
+        ** Branch targets are relative to this instruction.
         */
-        pFW = ((BC_OP(*pVM->ip) == FICL_OP_CALL))
-              ? (FICL_WORD *)(pVM->ip[1].p) : NULL;
-        if (pFW)
-            snprintf(outbuf, sizeof(outbuf), "next: %.*s", pFW->nName, pFW->name);
-        else
-            snprintf(outbuf, sizeof(outbuf), "next: opcode 0x%02x", BC_OP(*pVM->ip));
-#if 0
-        if (isPrimitive(pFW))
         {
-            strcat(outbuf, " ( primitive )");
+            char operand[nPAD];
+            CELL cell = debugOrigCell(pSys, (CELL *)pVM->ip);
+
+            seeOperand(pVM, (CELL *)pVM->ip, NULL, operand, sizeof(operand));
+            snprintf(outbuf, sizeof(outbuf), "next: %s%s%s", bcAttr(BC_OP(cell))->name,
+                     operand[0] ? " " : "", operand);
         }
-#endif
 
         vmTextOut(pVM, outbuf, true);
         debugPrompt(pVM);
