@@ -312,7 +312,7 @@ static void ficlReadLine(FICL_VM *pVM) /* ( c-addr u1 fileid -- u2 flag ior ) */
     int length = stackPopINT(pVM->pStack);
     char *address = (char *)stackPopPtr(pVM->pStack);
     int error;
-    int flag;
+    bool flag;
 
     clearerr(ff->f);
     *address = 0;
@@ -340,7 +340,7 @@ static void ficlReadLine(FICL_VM *pVM) /* ( c-addr u1 fileid -- u2 flag ior ) */
         length--;
 
     stackPushINT(pVM->pStack, length);
-    stackPushINT(pVM->pStack, flag);
+    stackPushUNS(pVM->pStack, FICL_BOOL(flag));
     stackPushINT(pVM->pStack, 0); /* ior */
 }
 
