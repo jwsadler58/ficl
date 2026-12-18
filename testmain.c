@@ -1686,8 +1686,8 @@ int main(int argc, char **argv)
     FICL_VM *pVM;
     FICL_SYSTEM *pSys;
     int i;
-    int fUnit = 0;
-    int fBench = 0;
+    bool fUnit = false;
+    bool fBench = false;
 
     /* Find '--test' and '--bench' anywhere on the command line */
     for (i = 1; i < argc; i++)
@@ -1695,7 +1695,7 @@ int main(int argc, char **argv)
         if (strcmp(argv[i], "--test") == 0)
         {
 #if FICL_UNIT_TEST
-            fUnit = 1;
+            fUnit = true;
 #else
             printf("Error: Unit tests not enabled in this build.\n");
             return 1;
@@ -1703,7 +1703,7 @@ int main(int argc, char **argv)
         }
         else if (strcmp(argv[i], "--bench") == 0)
         {
-            fBench = 1;
+            fBench = true;
         }
     }
 
