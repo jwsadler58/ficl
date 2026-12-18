@@ -962,7 +962,7 @@ static void stepBreak(FICL_VM *pVM)
 
     if (!pVM->fRestart)
     {
-        CELL    *pc   = (CELL *)pVM->ip - 1;
+        CELL    *pc   = pVM->ip - 1;
         FICL_INT slot = BC_IMM(*pc);
 
         if ((BC_OP(*pc) != FICL_OP_STEP_BREAK)
@@ -1015,9 +1015,9 @@ static void stepBreak(FICL_VM *pVM)
         */
         {
             char operand[nPAD];
-            CELL cell = debugOrigCell(pSys, (CELL *)pVM->ip);
+            CELL cell = debugOrigCell(pSys, pVM->ip);
 
-            seeOperand(pVM, (CELL *)pVM->ip, NULL, operand, sizeof(operand));
+            seeOperand(pVM, pVM->ip, NULL, operand, sizeof(operand));
             snprintf(outbuf, sizeof(outbuf), "next: %s%s%s", bcAttr(BC_OP(cell))->name,
                      operand[0] ? " " : "", operand);
         }
@@ -1045,7 +1045,7 @@ static void stepBreak(FICL_VM *pVM)
     }
     else if (!strincmp(si.cp, "b", si.count))
     {
-        CELL *pc = (CELL *)pVM->ip;
+        CELL *pc = pVM->ip;
         int slot = debugFindUser(pSys, pc);
 
         if (slot)
@@ -1092,7 +1092,7 @@ static void stepBreak(FICL_VM *pVM)
     else if (!strincmp(si.cp, "l", si.count))
     {
         FICL_WORD *xt;
-        xt = findEnclosingWord(pVM, (CELL *)(pVM->ip));
+        xt = findEnclosingWord(pVM, pVM->ip);
         if (xt)
         {
             stackPushPtr(pVM->pStack, xt);
