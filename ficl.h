@@ -670,9 +670,9 @@ void        vmStep         (FICL_VM *pVM);
 void        vmSetTextOut   (FICL_VM *pVM, OUTFUNC textOut);
 void        vmTextOut      (FICL_VM *pVM, const char *text, bool fNewline);
 void        vmThrow        (FICL_VM *pVM, int except);
-void        vmThrowErr     (FICL_VM *pVM, const char *fmt, ...);
-void        vmThrowUnderflow(FICL_VM *pVM);
-void        vmThrowOverflow (FICL_VM *pVM);
+FICL_NORETURN void vmThrowErr      (FICL_VM *pVM, const char *fmt, ...);
+FICL_NORETURN void vmThrowUnderflow(FICL_VM *pVM);
+FICL_NORETURN void vmThrowOverflow (FICL_VM *pVM);
 void        vmSigint       (FICL_VM *pVM);
                                         /* Break via longjmp - safe for POSIX signal handlers */
 #if FICL_WANT_INTERRUPT
