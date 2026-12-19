@@ -1574,6 +1574,7 @@ void vmTextOut(FICL_VM *pVM, const char *text, bool fNewline)
 {
     assert(pVM);
     assert(pVM->textOut);
+    assert(text);
     (pVM->textOut)(pVM, text, fNewline);
 
     return;
