@@ -1294,8 +1294,7 @@ suggested in DPANS Appendix A.13. Examples:
 </pre>
 
 <h3>Build Controls</h3>
-<p>Local variable support is optional because it adds a small amount of overhead
-to the outer interpreter. You can disable it by setting FICL_WANT_LOCALS
+<p>Local variable support is optional. You can disable it by setting FICL_WANT_LOCALS
 to 0 in sysdep.h or in your compiler flags.
 </p>
 <h3>Notes:</h3>
@@ -1331,10 +1330,8 @@ to 0 in sysdep.h or in your compiler flags.
 Click <a href="oo_in_c.html#review">here</a> for a short review of OO ideas,
 terms, and implementations in other languages.
 <h3>Design goals of Ficl OO syntax</h3>
-Ficl's object extensions provide the traditional OO benefits of associating
-data with the code that manipulates it, and reuse through single inheritance.
-Ficl also has some unusual capabilities that support interoperation with
-systems written in C.&nbsp;
+Ficl's object extensions map code to data and support single inheritance.
+Ficl OO can wrap data structures written in C.&nbsp;
 <ul>
 <li>
 Ficl objects are normally late bound for safety (late binding guarantees
@@ -1365,10 +1362,8 @@ written and instantiated in C.</li>
 </ul>
 
 <h3>Acknowledgements</h3>
-Ficl's OO syntax builds on the work of John Hayes and Dick Pountain, among
-others. OO Ficl is different from other OO Forths in a few ways, though
-(some things never change). First, unlike several implementations, the
-syntax is documented (<a href="#ootutorial">below</a>) beyond the source
+Ficl's OO syntax builds directly on the work of John Hayes and Dick Pountain, and borrows ideas from PERL.
+Ficl's OO syntax is documented (<a href="#ootutorial">below</a>) beyond the source
 code. In Ficl's spirit of working with C code, the OO syntax provides means
 to adapt existing data structures. I've tried to make Ficl's OO model simple
 and safe by unifying classes and objects, providing late binding by default,

@@ -53,6 +53,17 @@ a:hover {
   color: var(--accent);
 }
 
+.content a[href] {
+  color: var(--accent);
+  text-decoration: underline;
+  text-decoration-color: rgba(15, 118, 110, 0.35);
+  text-underline-offset: 2px;
+}
+
+.content a[href]:hover {
+  text-decoration-color: currentColor;
+}
+
 h1,
 h2,
 h3,
