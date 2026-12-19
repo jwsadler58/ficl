@@ -353,8 +353,8 @@ typedef CELL * IPTYPE; /* the VM's instruction pointer - points to bytecode CELL
 ** BC_IMM relies on arithmetic right shift (guaranteed by static_assert in sysdep.h).
 */
 #define BC_OP(cell)       ((FICL_OPCODE)((cell).u & 0xFF))
-#define BC_IMM(cell)      ((FICL_INT)((cell).i >> 8))
-#define BC_MAKE(op, imm)  ((FICL_UNS)((op) & 0xFF) | ((FICL_UNS)(FICL_INT)(imm) << 8))
+#define BC_IMM(cell)      ((cell).i >> 8)
+#define BC_MAKE(op, imm)  (((FICL_UNS)(op) & 0xFF) | ((FICL_UNS)(imm) << 8))
 
 /*
 ** Each VM has a placeholder for an output function -
