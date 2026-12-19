@@ -782,7 +782,7 @@
         CELL index; \
         CELL limit; \
         VM_CHECK_STACK_LOCAL(2, 0); \
-        *pVM->rStack->sp++ = *(CELL *)ip; /* absolute leave target cell */ \
+        *pVM->rStack->sp++ = *ip; /* absolute leave target cell */ \
         ip += 1; \
         index = *--dataTop; \
         limit = *--dataTop; \
@@ -794,7 +794,7 @@
         CELL index; \
         CELL limit; \
         VM_CHECK_STACK_LOCAL(2, 0); \
-        *pVM->rStack->sp++ = *(CELL *)ip; /* absolute leave target cell */ \
+        *pVM->rStack->sp++ = *ip; /* absolute leave target cell */ \
         ip += 1; \
         index = *--dataTop; \
         limit = *--dataTop; \
@@ -921,14 +921,14 @@
         (dataTop++)->p = _cp; \
         (dataTop++)->u = _sp->count; \
         _cp += _sp->count + 1; \
-        ip = (IPTYPE)(void *)alignPtr(_cp); \
+        ip = (IPTYPE)alignPtr(_cp); \
         goto OP_DONE; \
     } \
     case FICL_OP_CSTRINGLIT: { \
         FICL_STRING *_sp = (FICL_STRING *)(ip); \
         char *_cp = _sp->text; \
         _cp += _sp->count + 1; \
-        ip = (IPTYPE)(void *)alignPtr(_cp); \
+        ip = (IPTYPE)alignPtr(_cp); \
         VM_CHECK_STACK_LOCAL(0, 1); \
         (dataTop++)->p = _sp; \
         goto OP_DONE; \
@@ -1132,7 +1132,7 @@ void vmExecute(FICL_VM *pVM, FICL_WORD *pWord)
 #endif
             case FICL_OP_COLON: {
                 (returnTop++)->p = pVM->ip;
-                pVM->ip = (IPTYPE)(pWord->param);
+                pVM->ip = pWord->param;
                 goto OP_DONE;
             }
             case FICL_OP_DOES: {
@@ -1180,7 +1180,7 @@ void vmStep(FICL_VM *pVM)
     FICL_OPCODE opcode;
 
     bc = *ip++;
-    imm = (FICL_INT)(bc.i >> 8);
+    imm = bc.i >> 8;
     opcode = (FICL_OPCODE)(bc.u & 0xFF);
 
     if (opcode != FICL_OP_CALL)
@@ -1238,7 +1238,7 @@ void vmInnerLoop(FICL_VM *pVM)
     for (;;)
     {
         bc = *ip++;
-        imm = (FICL_INT)(bc.i >> 8);
+        imm = bc.i >> 8;
         opcode = (FICL_OPCODE)(bc.u & 0xFF);
 
         VM_OP_SWITCH_INNER(OP_CONTINUE);

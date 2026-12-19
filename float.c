@@ -830,7 +830,7 @@ static void fliteralParen(FICL_VM *pVM)
     vmCheckFStack(pVM, 0, 1);
 #endif
 
-    memcpy(&f, (CELL *)pVM->ip, sizeof(f));
+    memcpy(&f, pVM->ip, sizeof(f));
     PUSHFLOAT(f);
     vmBranchRelative(pVM, FICL_FLOAT_CELLS);
 }
