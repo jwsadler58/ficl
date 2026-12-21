@@ -163,7 +163,7 @@ typedef jmp_buf FICL_JMP_BUF;
 **         E N D  P L A T F O R M - S P E C I F I C   D E F I N I T I O N S
 *************************************************************************************/
 
-#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L
+#if defined(__cplusplus) || (defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L)
 #define FICL_NORETURN [[ noreturn ]]
 #else
 #include <stdnoreturn.h>
