@@ -4,6 +4,12 @@ CC       = clang
 CFLAGS   = -O2 -std=c11 -Wall -Wextra -Wno-unused-result
 DEPFLAGS = -MMD -MP
 
+# C++ compatibility check: clang++ only warns on some C-isms that g++ rejects,
+# so promote those to errors. C++20 admits in-order member designators.
+CXX      = clang++
+CXXCHECK = -x c++ -std=c++20 -Wall -Wextra -Wno-unused-result \
+           -Werror=c99-designator -Werror=reorder-init-list -fsyntax-only
+
 LIB      = ar cr
 RANLIB   = ranlib
 
@@ -59,6 +65,13 @@ $(FICL_OBJDIR)/%.o: %.c | $(FICL_OBJDIR) softcore.c
 $(FICLMIN_OBJDIR)/%.o: %.c | $(FICLMIN_OBJDIR) softcore.c
 	$(CC) $(CFLAGS) $(CFLAGS_FICLMIN) $(DEPFLAGS) -MF $(@:.o=.d) -c $< -o $@
 
+# === C++ compatibility check (syntax only; no objects produced) ===
+cxxcheck: softcore.c
+	@for f in $(FICL_SRCS); do \
+	    $(CXX) $(CXXCHECK) $(CFLAGS_FICL) $$f || exit 1; \
+	    $(CXX) $(CXXCHECK) $(CFLAGS_FICLMIN) $$f || exit 1; \
+	done
+
 $(FICL_OBJDIR):
 	@mkdir -p $(FICL_OBJDIR)
 
@@ -70,9 +83,9 @@ $(FICLMIN_OBJDIR):
 #
 #  === utility targets ===
 #
-.PHONY: all clean cleanobj cleanocd tags
+.PHONY: all clean cleanobj cleanocd cxxcheck tags
 
-all: cleanocd ficl ficlmin
+all: cleanocd ficl ficlmin cxxcheck
 	./ficl --test
 
 clean:
