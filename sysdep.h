@@ -163,6 +163,13 @@ typedef jmp_buf FICL_JMP_BUF;
 **         E N D  P L A T F O R M - S P E C I F I C   D E F I N I T I O N S
 *************************************************************************************/
 
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L
+#define FICL_NORETURN [[ noreturn ]]
+#else
+#include <stdnoreturn.h>
+#define FICL_NORETURN noreturn
+#endif
+
 /*
 ** FICL_IGNORE Macro to silence "unused parameter" warnings
 ** Changed from IGNORE because microsoft defined it pooly in winbase.h

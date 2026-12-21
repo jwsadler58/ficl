@@ -1591,7 +1591,7 @@ void vmThrow(FICL_VM *pVM, int except)
         FICL_LONGJMP(*(pVM->pState), except);
 }
 
-void vmThrowErr(FICL_VM *pVM, const char *fmt, ...)
+FICL_NORETURN void vmThrowErr(FICL_VM *pVM, const char *fmt, ...)
 {
     va_list va;
     va_start(va, fmt);
@@ -1601,13 +1601,13 @@ void vmThrowErr(FICL_VM *pVM, const char *fmt, ...)
     FICL_LONGJMP(*(pVM->pState), VM_ERREXIT);
 }
 
-void vmThrowOverflow(FICL_VM *pVM)
+FICL_NORETURN void vmThrowOverflow(FICL_VM *pVM)
 {
     vmTextOut(pVM, "Error: Stack overflow", true);
     FICL_LONGJMP(*(pVM->pState), VM_ERREXIT);
 }
 
-void vmThrowUnderflow(FICL_VM *pVM)
+FICL_NORETURN void vmThrowUnderflow(FICL_VM *pVM)
 {
     vmTextOut(pVM, "Error: Stack underflow", true);
     FICL_LONGJMP(*(pVM->pState), VM_ERREXIT);
