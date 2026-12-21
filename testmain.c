@@ -1181,7 +1181,7 @@ void buildTestInterface(FICL_SYSTEM *pSys)
     static void dbgCapture(FICL_VM *pVM, const char *text, bool fNewline)
     {
         size_t room;
-        size_t n    = text ? strlen(text) : 0;
+        size_t n = strlen(text);
 
         (void)pVM;
         if (dbgLen + 2 > sizeof(dbgOut))
