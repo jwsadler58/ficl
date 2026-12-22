@@ -12,13 +12,49 @@ env:
 
 jobs:
   build:
-    name: Build on ${{ matrix.os }}
+    name: Build ${{ matrix.cc }} / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
 
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        include:
+          - os: ubuntu-latest
+            cc: gcc -std=c11
+          - os: ubuntu-latest
+            cc: gcc -std=c17
+          - os: ubuntu-latest
+            cc: gcc -std=c23
+          - os: ubuntu-latest
+            cc: g++ -std=c++11
+          - os: ubuntu-latest
+            cc: g++ -std=c++14
+          - os: ubuntu-latest
+            cc: g++ -std=c++17
+          - os: ubuntu-latest
+            cc: g++ -std=c++20
+          - os: ubuntu-latest
+            cc: g++ -std=c++23
+          - os: macos-latest
+            cc: clang -std=c11
+          - os: macos-latest
+            cc: clang -std=c17
+          - os: macos-latest
+            cc: clang -std=c23
+          - os: macos-latest
+            cc: clang++ -std=c++11
+          - os: macos-latest
+            cc: clang++ -std=c++14
+          - os: macos-latest
+            cc: clang++ -std=c++17
+          - os: macos-latest
+            cc: clang++ -std=c++20
+          - os: macos-latest
+            cc: clang++ -std=c++23
+          - os: windows-latest
+            cc: cl /std:c11
+          - os: windows-latest
+            cc: cl /std:c17
 
     steps:
       - name: Check out repository
@@ -28,9 +64,9 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           if [ -f Makefile.linux ]; then
-            make -f Makefile.linux clean ficl ficlmin
+            make -f Makefile.linux CC="${{ matrix.cc }}" clean ficl ficlmin
           else
-            make -f makefile.linux clean ficl
+            make -f makefile.linux CC="${{ matrix.cc }}" clean ficl
           fi
 
       - name: Set up Emscripten (macOS)
@@ -41,9 +77,9 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           if [ -f Makefile.macos ]; then
-            make -f Makefile.macos clean ficl ficlmin
+            make -f Makefile.macos CC="${{ matrix.cc }}" clean ficl ficlmin
           else
-            make -f makefile.macos clean ficl ficlmin
+            make -f makefile.macos CC="${{ matrix.cc }}" clean ficl ficlmin
           fi
           EM_CACHE=$EMSDK/upstream/emscripten/cache make -f makefile.wasm clean wasm
 
@@ -60,7 +96,7 @@ jobs:
           echo WindowsSDKVersion=%WindowsSDKVersion%
           set "LIB=%VCToolsInstallDir%lib\x64;%UniversalCRTSdkDir%Lib\%UCRTVersion%\ucrt\x64;%WindowsSdkDir%Lib\%WindowsSDKVersion%\um\x64"
           echo LIB=%LIB%
-          nmake /E /f makefile.windows clean ficl.exe
+          nmake /E /f makefile.windows CC="${{ matrix.cc }}" clean ficl.exe
 
       - name: Run tests (Linux/macOS)
         if: runner.os != 'Windows'
