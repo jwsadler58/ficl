@@ -1022,7 +1022,7 @@ static void stepBreak(FICL_VM *pVM)
         ** Branch targets are relative to this instruction.
         */
         {
-            char operand[nPAD];
+            char operand[nPAD-10];
             CELL cell = debugOrigCell(pSys, pVM->ip);
 
             seeOperand(pVM, pVM->ip, NULL, operand, sizeof(operand));
