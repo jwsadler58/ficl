@@ -20,48 +20,72 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
+            compiler: gcc
             cc: gcc -std=c11
           - os: ubuntu-latest
+            compiler: gcc
             cc: gcc -std=c17
           - os: ubuntu-latest
+            compiler: gcc
             cc: gcc -std=c23
           - os: ubuntu-latest
+            compiler: gcc
             cc: g++ -std=c++11
           - os: ubuntu-latest
+            compiler: gcc
             cc: g++ -std=c++14
           - os: ubuntu-latest
+            compiler: gcc
             cc: g++ -std=c++17
           - os: ubuntu-latest
+            compiler: gcc
             cc: g++ -std=c++20
           - os: ubuntu-latest
+            compiler: gcc
             cc: g++ -std=c++23
-          - os: macos-latest
+          - os: ubuntu-latest
+            compiler: clang
             cc: clang -std=c11
-          - os: macos-latest
+          - os: ubuntu-latest
+            compiler: clang
             cc: clang -std=c17
-          - os: macos-latest
+          - os: ubuntu-latest
+            compiler: clang
             cc: clang -std=c23
-          - os: macos-latest
-            cc: clang++ -std=c++11
-          - os: macos-latest
-            cc: clang++ -std=c++14
-          - os: macos-latest
-            cc: clang++ -std=c++17
-          - os: macos-latest
-            cc: clang++ -std=c++20
-          - os: macos-latest
-            cc: clang++ -std=c++23
+          - os: ubuntu-latest
+            compiler: clang
+            cc: clang++ -std=c++11 -Wno-deprecated
+          - os: ubuntu-latest
+            compiler: clang
+            cc: clang++ -std=c++14 -Wno-deprecated
+          - os: ubuntu-latest
+            compiler: clang
+            cc: clang++ -std=c++17 -Wno-deprecated
+          - os: ubuntu-latest
+            compiler: clang
+            cc: clang++ -std=c++20 -Wno-deprecated
+          - os: ubuntu-latest
+            compiler: clang
+            cc: clang++ -std=c++23 -Wno-deprecated
+          - os: ubuntu-latest
+            compiler: emcc
+            cc: emcc
           - os: windows-latest
+            compiler: cl
             cc: cl /std:c11
           - os: windows-latest
+            compiler: cl
             cc: cl /std:c17
+          - os: macos-latest
+            compiler: clang
+            cc: clang
 
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
 
       - name: Build (Linux)
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && matrix.compiler != 'emcc'
         run: |
           if [ -f Makefile.linux ]; then
             make -f Makefile.linux CC="${{ matrix.cc }}" clean ficl ficlmin
@@ -69,19 +93,23 @@ jobs:
             make -f makefile.linux CC="${{ matrix.cc }}" clean ficl
           fi
 
-      - name: Set up Emscripten (macOS)
-        if: runner.os == 'macOS'
+      - name: Set up Emscripten (Linux/macOS)
+        if: matrix.compiler == 'emcc'
         uses: emscripten-core/setup-emsdk@v16
 
+      - name: Build Emscripten (Linux/macOS)
+        if: matrix.compiler == 'emcc'
+        run: |
+          EM_CACHE=$EMSDK/upstream/emscripten/cache make -f makefile.wasm CC="${{ matrix.cc }}" clean wasm
+
       - name: Build (macOS)
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && matrix.compiler != 'emcc'
         run: |
           if [ -f Makefile.macos ]; then
             make -f Makefile.macos CC="${{ matrix.cc }}" clean ficl ficlmin
           else
             make -f makefile.macos CC="${{ matrix.cc }}" clean ficl ficlmin
           fi
-          EM_CACHE=$EMSDK/upstream/emscripten/cache make -f makefile.wasm clean wasm
 
       - name: Build (Windows)
         if: runner.os == 'Windows'
@@ -99,7 +127,7 @@ jobs:
           nmake /E /f makefile.windows CC="${{ matrix.cc }}" clean ficl.exe
 
       - name: Run tests (Linux/macOS)
-        if: runner.os != 'Windows'
+        if: matrix.compiler == 'gcc' || matrix.compiler == 'clang'
         run: |
           ./ficl --test
 
