@@ -435,8 +435,43 @@ static_assert((-1 >> 1) == -1, "arithmetic right shift required for BC_IMM");
 ** Used in switch default clauses to suppress bounds checks on jump tables. */
 #if defined(__GNUC__) || defined(__clang__)
     #define FICL_UNREACHABLE() __builtin_unreachable()
+    #define FICL_UNLIKELY(x)   __builtin_expect(!!(x), 0)
 #else
     #define FICL_UNREACHABLE() ((void)0)
+    #define FICL_UNLIKELY(x)   (x)
+#endif
+
+/*
+** FICL_USE_COMPUTED_GOTO enables threaded-code dispatch in vmInnerLoop()
+** using the GCC/Clang labels-as-values extension. Override with
+** -DFICL_USE_COMPUTED_GOTO=0 to force the standard C11 switch loop.
+*/
+#if !defined (FICL_USE_COMPUTED_GOTO)
+    #if (defined(__GNUC__) || defined(__clang__)) && !defined(__EMSCRIPTEN__) && !defined(__wasm__)
+        #define FICL_USE_COMPUTED_GOTO 1
+    #else
+        #define FICL_USE_COMPUTED_GOTO 0
+    #endif
+#endif
+
+#if FICL_USE_COMPUTED_GOTO
+    #define FICL_DISPATCH_BARRIER(target) \
+        __asm__ volatile("" : "+r"(target))
+#else
+    #define FICL_DISPATCH_BARRIER(target) ((void)0)
+#endif
+
+/*
+** FICL_HAVE_INT128 enables native 128-bit unsigned arithmetic for 64-bit
+** ficlLongMul() and ficlLongDiv(). Override with -DFICL_HAVE_INT128=0 to
+** force the portable C11 fallback.
+*/
+#if !defined (FICL_HAVE_INT128)
+    #if defined(__SIZEOF_INT128__)
+        #define FICL_HAVE_INT128 1
+    #else
+        #define FICL_HAVE_INT128 0
+    #endif
 #endif
 
 #if FICL_WANT_FLOAT

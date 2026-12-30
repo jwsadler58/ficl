@@ -97,6 +97,7 @@ INTQR dpmFlooredDivI(DPINT num, FICL_INT den)
 {
     INTQR qr;
     UNSQR uqr;
+    FICL_UNS uden;
     int signRem = 1;
     int signQuot = 1;
 
@@ -108,26 +109,30 @@ INTQR dpmFlooredDivI(DPINT num, FICL_INT den)
 
     if (den < 0)
     {
-        den      = -den;
+        uden     = (FICL_UNS)0 - (FICL_UNS)den;
         signRem  = -signRem;
         signQuot = -signQuot;
     }
+    else
+    {
+        uden = (FICL_UNS)den;
+    }
 
-    uqr = ficlLongDiv(dpmCastIU(num), (FICL_UNS)den);
-    qr = dpmCastQRUI(uqr);
+    uqr = ficlLongDiv(dpmCastIU(num), uden);
     if (signQuot < 0)
     {
-        qr.quot = -qr.quot;
-        if (qr.rem != 0)
+        uqr.quot = (FICL_UNS)0 - uqr.quot;
+        if (uqr.rem != 0)
         {
-            qr.quot--;
-            qr.rem = den - qr.rem;
+            uqr.quot--;
+            uqr.rem = uden - uqr.rem;
         }
     }
 
     if (signRem < 0)
-        qr.rem = -qr.rem;
+        uqr.rem = (FICL_UNS)0 - uqr.rem;
 
+    qr = dpmCastQRUI(uqr);
     return qr;
 }
 
@@ -173,21 +178,31 @@ DPUNS dpmMac(DPUNS u, FICL_UNS mul, FICL_UNS add)
 DPINT dpmMulI(FICL_INT x, FICL_INT y)
 {
     DPUNS prod;
+    FICL_UNS ux;
+    FICL_UNS uy;
     int sign = 1;
 
     if (x < 0)
     {
         sign = -sign;
-        x = -x;
+        ux = (FICL_UNS)0 - (FICL_UNS)x;
+    }
+    else
+    {
+        ux = (FICL_UNS)x;
     }
 
     if (y < 0)
     {
         sign = -sign;
-        y = -y;
+        uy = (FICL_UNS)0 - (FICL_UNS)y;
+    }
+    else
+    {
+        uy = (FICL_UNS)y;
     }
 
-    prod = ficlLongMul(x, y);
+    prod = ficlLongMul(ux, uy);
     if (sign > 0)
         return dpmCastUI(prod);
     else
@@ -201,13 +216,14 @@ DPINT dpmMulI(FICL_INT x, FICL_INT y)
 **************************************************************************/
 DPINT dpmNegate(DPINT x)
 {
-    x.hi = ~x.hi;
-    x.lo = ~x.lo;
-    x.lo ++;
-    if (x.lo == 0)
-        x.hi++;
+    DPUNS u = dpmCastIU(x);
 
-    return x;
+    u.hi = ~u.hi;
+    u.lo = ~u.lo + 1u;
+    if (u.lo == 0)
+        u.hi++;
+
+    return dpmCastUI(u);
 }
 
 
@@ -266,6 +282,7 @@ INTQR dpmSymmetricDivI(DPINT num, FICL_INT den)
 {
     INTQR qr;
     UNSQR uqr;
+    FICL_UNS uden;
     int signRem = 1;
     int signQuot = 1;
 
@@ -278,18 +295,22 @@ INTQR dpmSymmetricDivI(DPINT num, FICL_INT den)
 
     if (den < 0)
     {
-        den      = -den;
+        uden     = (FICL_UNS)0 - (FICL_UNS)den;
         signQuot = -signQuot;
     }
+    else
+    {
+        uden = (FICL_UNS)den;
+    }
 
-    uqr = ficlLongDiv(dpmCastIU(num), (FICL_UNS)den);
-    qr = dpmCastQRUI(uqr);
+    uqr = ficlLongDiv(dpmCastIU(num), uden);
     if (signRem < 0)
-        qr.rem = -qr.rem;
+        uqr.rem = (FICL_UNS)0 - uqr.rem;
 
     if (signQuot < 0)
-        qr.quot = -qr.quot;
+        uqr.quot = (FICL_UNS)0 - uqr.quot;
 
+    qr = dpmCastQRUI(uqr);
     return qr;
 }
 
@@ -352,8 +373,49 @@ UNS16 dpmUMod(DPUNS *pUD, UNS16 base)
 
 
 #if PORTABLE_LONGMULDIV
+#if FICL_HAVE_INT128 && (UINTPTR_MAX == UINT64_MAX)
+__extension__ typedef unsigned __int128 ficlUint128;
+
+DPUNS ficlLongMul(FICL_UNS x, FICL_UNS y)
+{
+    DPUNS result;
+    ficlUint128 prod = (ficlUint128)x * (ficlUint128)y;
+
+    result.lo = (FICL_UNS)prod;
+    result.hi = (FICL_UNS)(prod >> 64);
+    return result;
+}
+
+UNSQR ficlLongDiv(DPUNS q, FICL_UNS y)
+{
+    UNSQR result;
+
+    if (FICL_UNLIKELY(y == 0))
+    {
+        result.quot = ~(FICL_UNS)0;
+        result.rem  = q.lo;
+        return result;
+    }
+
+    if (q.hi == 0)
+    {
+        result.quot = q.lo / y;
+        result.rem  = q.lo % y;
+        return result;
+    }
+
+    {
+        ficlUint128 num  = ((ficlUint128)q.hi << 64) | (ficlUint128)q.lo;
+        ficlUint128 quot = num / (ficlUint128)y;
+
+        result.quot = (FICL_UNS)quot;
+        result.rem  = (FICL_UNS)(num - quot * (ficlUint128)y);
+        return result;
+    }
+}
+#else
 /*
-** LLM versions - no helper funcs needed
+** Portable C11 fallback - no helper funcs needed
 */
 DPUNS ficlLongMul(FICL_UNS x, FICL_UNS y)
 {
@@ -409,8 +471,19 @@ UNSQR ficlLongDiv(DPUNS q, FICL_UNS y)
     DPUNS   rem  = { 0, 0 };  /* needs bits+1, so keep as 2-word */
     FICL_UNS quot = 0;
 
-    /* optional: guard against divide by zero if not handled elsewhere */
-    /* if (y == 0) { result.quot = 0; result.rem = 0; return result; } */
+    if (FICL_UNLIKELY(y == 0))
+    {
+        result.quot = ~(FICL_UNS)0;
+        result.rem  = q.lo;
+        return result;
+    }
+
+    if (q.hi == 0)
+    {
+        result.quot = q.lo / y;
+        result.rem  = q.lo % y;
+        return result;
+    }
 
     for (int i = total - 1; i >= 0; --i)
     {
@@ -445,5 +518,6 @@ UNSQR ficlLongDiv(DPUNS q, FICL_UNS y)
     result.rem  = rem.lo; /* remainder fits in one word */
     return result;
 }
+#endif /* FICL_HAVE_INT128 && (UINTPTR_MAX == UINT64_MAX) */
 
 #endif /* PORTABLE_LONGMULDIV */
