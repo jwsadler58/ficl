@@ -59,15 +59,22 @@
 #include "dpmath.h"
 
 #if FICL_ROBUST > 1
+    #define VM_CHECK_UNDERFLOW(top, base, pop) \
+        (((pop) == 1) ? ((top) <= (base)) : (((pop) > 0) && (((top) - (base)) < (pop))))
+    #define VM_CHECK_OVERFLOW(top, limit, pop, push) \
+        ((((push) - (pop)) == 1) ? ((top) >= (limit)) : (((push) > (pop)) && (((limit) - (top)) < ((push) - (pop)))))
     #define VM_CHECK_STACK_LOCAL(pop, push) \
         do { \
-            int depth = (int)(dataTop - pVM->pStack->base); \
-            if (depth < (pop)) { \
+            if (FICL_UNLIKELY(VM_CHECK_UNDERFLOW(dataTop, dataBase, (pop)))) { \
                 pVM->pStack->sp = dataTop; \
+                rStack->sp = returnTop; \
+                IF_FLOAT(pVM->fStack->sp = floatTop;) \
                 vmThrowUnderflow(pVM); \
             } \
-            if (depth - (pop) + (push) > (int)pVM->pStack->nCells) { \
+            if (FICL_UNLIKELY(VM_CHECK_OVERFLOW(dataTop, dataLimit, (pop), (push)))) { \
                 pVM->pStack->sp = dataTop; \
+                rStack->sp = returnTop; \
+                IF_FLOAT(pVM->fStack->sp = floatTop;) \
                 vmThrowOverflow(pVM); \
             } \
         } while (0)
@@ -81,15 +88,17 @@
         /* Float stack cached - use local floatTop variable */
         #define VM_CHECK_FSTACK_LOCAL(pop, push) \
             do { \
-                int fdepth = (int)(floatTop - pVM->fStack->base); \
-                if (fdepth < (pop)) { \
-                    pVM->fStack->sp = floatTop; \
+                FICL_FSTACK *_fs = pVM->fStack; \
+                if (FICL_UNLIKELY(VM_CHECK_UNDERFLOW(floatTop, _fs->base, (pop)))) { \
+                    _fs->sp = floatTop; \
                     pVM->pStack->sp = dataTop; \
+                    rStack->sp = returnTop; \
                     vmThrowUnderflow(pVM); \
                 } \
-                if (fdepth - (pop) + (push) > (int)pVM->fStack->nCells) { \
-                    pVM->fStack->sp = floatTop; \
+                if (FICL_UNLIKELY(VM_CHECK_OVERFLOW(floatTop, _fs->base + _fs->nCells, (pop), (push)))) { \
+                    _fs->sp = floatTop; \
                     pVM->pStack->sp = dataTop; \
+                    rStack->sp = returnTop; \
                     vmThrowOverflow(pVM); \
                 } \
             } while (0)
@@ -107,16 +116,24 @@
 #endif
 
 /*
+** Dispatch macros: switch-based by default (for vmExecute, vmStep, and the
+** portable vmInnerLoop fallback). Redefined for computed-goto dispatch in
+** vmInnerLoop() when FICL_USE_COMPUTED_GOTO is enabled.
+*/
+#define VM_OP_LABEL(name)    case FICL_OP_##name:
+#define VM_OP_DISPATCH(lbl)  goto lbl
+
+/*
 ** X-Macro definitions for stack operations
 ** Each operation is defined once and can be instantiated with different continuations.
 ** The generator takes: (label, name, pop_count, push_count, code_block)
 ** where 'label' is the goto target (OP_DONE or OP_CONTINUE)
 */
 #define GEN_OP_CASE_LABEL(label, name, pop, push, code) \
-    case FICL_OP_##name: { \
+    VM_OP_LABEL(name) { \
         VM_CHECK_STACK_LOCAL(pop, push); \
         code \
-        goto label; \
+        VM_OP_DISPATCH(label); \
     }
 
 /* Old macro now uses X-macro (fully backward compatible) */
@@ -227,7 +244,7 @@
     }) \
     OP(label, PLUS_STORE, 2, 0, { \
         CELL *addr = (CELL *)(--dataTop)->p; \
-        addr->i += (--dataTop)->i; \
+        addr->u += (--dataTop)->u; \
     }) \
     OP(label, C_FETCH, 1, 1, { \
         dataTop[-1].u = (FICL_UNS)(*(UNS8 *)dataTop[-1].p); \
@@ -244,41 +261,65 @@
         *addr = (UNS16)(--dataTop)->u; \
     }) \
     OP(label, PLUS, 2, 1, { \
-        i = (--dataTop)->i; \
-        dataTop[-1].i += i; \
+        u = (--dataTop)->u; \
+        dataTop[-1].u += u; \
     }) \
     OP(label, MINUS, 2, 1, { \
-        i = (--dataTop)->i; \
-        dataTop[-1].i -= i; \
+        u = (--dataTop)->u; \
+        dataTop[-1].u -= u; \
     }) \
     OP(label, STAR, 2, 1, { \
-        i = (--dataTop)->i; \
-        dataTop[-1].i *= i; \
+        u = (--dataTop)->u; \
+        dataTop[-1].u *= u; \
     }) \
     OP(label, SLASH, 2, 1, { \
+        FICL_INT dividend = dataTop[-2].i; \
         i = (--dataTop)->i; \
-        dataTop[-1].i /= i; \
+        if (FICL_UNLIKELY(((FICL_UNS)i + (FICL_UNS)1) <= (FICL_UNS)1)) \
+        { \
+            if (i == 0) \
+                dataTop[-1].i = (dividend < 0) ? 1 : -1; \
+            else \
+                dataTop[-1].i = (dividend == INTPTR_MIN) ? INTPTR_MIN : -dividend; \
+        } \
+        else \
+        { \
+            dataTop[-1].i = dividend / i; \
+        } \
     }) \
     OP(label, MOD, 2, 1, { \
-        DPINT d1; \
-        INTQR qr; \
+        FICL_INT dividend = dataTop[-2].i; \
         i = (--dataTop)->i; \
-        d1.lo = (--dataTop)->i; \
-        dpmExtendI(d1); \
-        qr = dpmSymmetricDivI(d1, i); \
-        dataTop->i = qr.rem; \
-        dataTop++; \
+        if (FICL_UNLIKELY(((FICL_UNS)i + (FICL_UNS)1) <= (FICL_UNS)1)) \
+        { \
+            dataTop[-1].i = (i == 0) ? dividend : 0; \
+        } \
+        else \
+        { \
+            dataTop[-1].i = dividend % i; \
+        } \
     }) \
     OP(label, SLASH_MOD, 2, 2, { \
-        DPINT d1; \
-        INTQR qr; \
-        i = (--dataTop)->i; \
-        d1.lo = (--dataTop)->i; \
-        dpmExtendI(d1); \
-        qr = dpmSymmetricDivI(d1, i); \
-        dataTop[0].i = qr.rem; \
-        dataTop[1].i = qr.quot; \
-        dataTop += 2; \
+        FICL_INT dividend = dataTop[-2].i; \
+        i = dataTop[-1].i; \
+        if (FICL_UNLIKELY(((FICL_UNS)i + (FICL_UNS)1) <= (FICL_UNS)1)) \
+        { \
+            if (i == 0) \
+            { \
+                dataTop[-2].i = dividend; \
+                dataTop[-1].i = (dividend < 0) ? 1 : -1; \
+            } \
+            else \
+            { \
+                dataTop[-2].i = 0; \
+                dataTop[-1].i = (dividend == INTPTR_MIN) ? INTPTR_MIN : -dividend; \
+            } \
+        } \
+        else \
+        { \
+            dataTop[-2].i = dividend % i; \
+            dataTop[-1].i = dividend / i; \
+        } \
     }) \
     OP(label, STAR_SLASH, 3, 1, { \
         DPINT prod; \
@@ -302,19 +343,19 @@
         dataTop += 2; \
     }) \
     OP(label, ONE_PLUS, 1, 1, { \
-        dataTop[-1].i += 1; \
+        dataTop[-1].u += 1u; \
     }) \
     OP(label, ONE_MINUS, 1, 1, { \
-        dataTop[-1].i -= 1; \
+        dataTop[-1].u -= 1u; \
     }) \
     OP(label, TWO_STAR, 1, 1, { \
-        dataTop[-1].i *= 2; \
+        dataTop[-1].u <<= 1; \
     }) \
     OP(label, TWO_SLASH, 1, 1, { \
         dataTop[-1].i >>= 1; \
     }) \
     OP(label, NEGATE, 1, 1, { \
-        dataTop[-1].i = -dataTop[-1].i; \
+        dataTop[-1].u = (FICL_UNS)0 - dataTop[-1].u; \
     }) \
     OP(label, MAX, 2, 1, { \
         i = (--dataTop)->i; \
@@ -389,35 +430,35 @@
         dataTop[-1].u >>= u; \
     }) \
     OP(label, TO_R, 1, 0, { \
-        *pVM->rStack->sp++ = *--dataTop; \
+        *returnTop++ = *--dataTop; \
     }) \
     OP(label, R_FROM, 0, 1, { \
-        *dataTop++ = *--pVM->rStack->sp; \
+        *dataTop++ = *--returnTop; \
     }) \
     OP(label, R_FETCH, 0, 1, { \
-        *dataTop++ = pVM->rStack->sp[-1]; \
+        *dataTop++ = returnTop[-1]; \
     }) \
     OP(label, 2TO_R, 2, 0, { \
         c = dataTop[-1]; \
         dataTop[-1] = dataTop[-2]; \
         dataTop[-2] = c; \
-        *pVM->rStack->sp++ = *--dataTop; \
-        *pVM->rStack->sp++ = *--dataTop; \
+        *returnTop++ = *--dataTop; \
+        *returnTop++ = *--dataTop; \
     }) \
     OP(label, 2R_FROM, 0, 2, { \
-        *dataTop++ = *--pVM->rStack->sp; \
-        *dataTop++ = *--pVM->rStack->sp; \
+        *dataTop++ = *--returnTop; \
+        *dataTop++ = *--returnTop; \
         c = dataTop[-1]; \
         dataTop[-1] = dataTop[-2]; \
         dataTop[-2] = c; \
     }) \
     OP(label, 2R_FETCH, 0, 2, { \
-        dataTop[0] = pVM->rStack->sp[-2]; \
-        dataTop[1] = pVM->rStack->sp[-1]; \
+        dataTop[0] = returnTop[-2]; \
+        dataTop[1] = returnTop[-1]; \
         dataTop += 2; \
     }) \
     OP(label, DEPTH, 0, 1, { \
-        dataTop->i = dataTop - pVM->pStack->base; \
+        dataTop->i = dataTop - dataBase; \
         dataTop++; \
     })
 
@@ -428,58 +469,58 @@
     #define FSTACK_TOP floatTop
 
     #define VM_OP_CASES_FLOAT(OP_DONE) \
-        case FICL_OP_FDUP: { \
+        VM_OP_LABEL(FDUP) { \
             VM_CHECK_FSTACK_LOCAL(1, 2); \
             *FSTACK_TOP = FSTACK_TOP[-1]; \
             FSTACK_TOP++; \
-            goto OP_DONE; \
+            VM_OP_DISPATCH(OP_DONE); \
         } \
-        case FICL_OP_FDROP: { \
+        VM_OP_LABEL(FDROP) { \
             VM_CHECK_FSTACK_LOCAL(1, 0); \
             FSTACK_TOP--; \
-            goto OP_DONE; \
+            VM_OP_DISPATCH(OP_DONE); \
         } \
-        case FICL_OP_FSWAP: { \
+        VM_OP_LABEL(FSWAP) { \
             FICL_FLOAT f; \
             VM_CHECK_FSTACK_LOCAL(2, 2); \
             f = FSTACK_TOP[-1]; \
             FSTACK_TOP[-1] = FSTACK_TOP[-2]; \
             FSTACK_TOP[-2] = f; \
-            goto OP_DONE; \
+            VM_OP_DISPATCH(OP_DONE); \
         } \
-        case FICL_OP_FOVER: { \
+        VM_OP_LABEL(FOVER) { \
             VM_CHECK_FSTACK_LOCAL(2, 3); \
             *FSTACK_TOP = FSTACK_TOP[-2]; \
             FSTACK_TOP++; \
-            goto OP_DONE; \
+            VM_OP_DISPATCH(OP_DONE); \
         } \
-        case FICL_OP_FROT: { \
+        VM_OP_LABEL(FROT) { \
             FICL_FLOAT f; \
             VM_CHECK_FSTACK_LOCAL(3, 3); \
             f = FSTACK_TOP[-3]; \
             FSTACK_TOP[-3] = FSTACK_TOP[-2]; \
             FSTACK_TOP[-2] = FSTACK_TOP[-1]; \
             FSTACK_TOP[-1] = f; \
-            goto OP_DONE; \
+            VM_OP_DISPATCH(OP_DONE); \
         } \
-        case FICL_OP_FMINUS_ROT: { \
+        VM_OP_LABEL(FMINUS_ROT) { \
             FICL_FLOAT f; \
             VM_CHECK_FSTACK_LOCAL(3, 3); \
             f = FSTACK_TOP[-1]; \
             FSTACK_TOP[-1] = FSTACK_TOP[-2]; \
             FSTACK_TOP[-2] = FSTACK_TOP[-3]; \
             FSTACK_TOP[-3] = f; \
-            goto OP_DONE; \
+            VM_OP_DISPATCH(OP_DONE); \
         } \
-        case FICL_OP_FPICK: { \
+        VM_OP_LABEL(FPICK) { \
             VM_CHECK_STACK_LOCAL(1, 0); \
             i = (--dataTop)->i; \
             VM_CHECK_FSTACK_LOCAL(i + 1, i + 2); \
             *FSTACK_TOP = FSTACK_TOP[-i - 1]; \
             FSTACK_TOP++; \
-            goto OP_DONE; \
+            VM_OP_DISPATCH(OP_DONE); \
         } \
-        case FICL_OP_FROLL: { \
+        VM_OP_LABEL(FROLL) { \
             VM_CHECK_STACK_LOCAL(1, 0); \
             i = (--dataTop)->i; \
             if (i < 0) \
@@ -490,9 +531,9 @@
                 memmove(&FSTACK_TOP[-i - 1], &FSTACK_TOP[-i], i * sizeof(FICL_FLOAT)); \
                 FSTACK_TOP[-1] = f; \
             } \
-            goto OP_DONE; \
+            VM_OP_DISPATCH(OP_DONE); \
         } \
-        case FICL_OP_FMINUS_ROLL: { \
+        VM_OP_LABEL(FMINUS_ROLL) { \
             VM_CHECK_STACK_LOCAL(1, 0); \
             i = (--dataTop)->i; \
             if (i < 0) \
@@ -503,21 +544,21 @@
                 memmove(&FSTACK_TOP[-i], &FSTACK_TOP[-i - 1], i * sizeof(FICL_FLOAT)); \
                 FSTACK_TOP[-i - 1] = f; \
             } \
-            goto OP_DONE; \
+            VM_OP_DISPATCH(OP_DONE); \
         } \
-        case FICL_OP_F2DUP: { \
+        VM_OP_LABEL(F2DUP) { \
             VM_CHECK_FSTACK_LOCAL(2, 4); \
             FSTACK_TOP[0] = FSTACK_TOP[-2]; \
             FSTACK_TOP[1] = FSTACK_TOP[-1]; \
             FSTACK_TOP += 2; \
-            goto OP_DONE; \
+            VM_OP_DISPATCH(OP_DONE); \
         } \
-        case FICL_OP_F2DROP: { \
+        VM_OP_LABEL(F2DROP) { \
             VM_CHECK_FSTACK_LOCAL(2, 0); \
             FSTACK_TOP -= 2; \
-            goto OP_DONE; \
+            VM_OP_DISPATCH(OP_DONE); \
         } \
-        case FICL_OP_F2SWAP: { \
+        VM_OP_LABEL(F2SWAP) { \
             FICL_FLOAT f1, f2; \
             VM_CHECK_FSTACK_LOCAL(4, 4); \
             f1 = FSTACK_TOP[-1]; \
@@ -526,139 +567,139 @@
             FSTACK_TOP[-2] = FSTACK_TOP[-4]; \
             FSTACK_TOP[-3] = f1; \
             FSTACK_TOP[-4] = f2; \
-            goto OP_DONE; \
+            VM_OP_DISPATCH(OP_DONE); \
         } \
-        case FICL_OP_F2OVER: { \
+        VM_OP_LABEL(F2OVER) { \
             VM_CHECK_FSTACK_LOCAL(4, 6); \
             FSTACK_TOP[0] = FSTACK_TOP[-4]; \
             FSTACK_TOP[1] = FSTACK_TOP[-3]; \
             FSTACK_TOP += 2; \
-            goto OP_DONE; \
+            VM_OP_DISPATCH(OP_DONE); \
         } \
-        case FICL_OP_FQUESTION_DUP: { \
+        VM_OP_LABEL(FQUESTION_DUP) { \
             VM_CHECK_FSTACK_LOCAL(1, 2); \
             if (FSTACK_TOP[-1] != 0) { \
                 *FSTACK_TOP = FSTACK_TOP[-1]; \
                 FSTACK_TOP++; \
             } \
-            goto OP_DONE; \
+            VM_OP_DISPATCH(OP_DONE); \
         } \
-        case FICL_OP_FPLUS: { \
+        VM_OP_LABEL(FPLUS) { \
             FICL_FLOAT f; \
             VM_CHECK_FSTACK_LOCAL(2, 1); \
             f = *--FSTACK_TOP; \
             FSTACK_TOP[-1] += f; \
-            goto OP_DONE; \
+            VM_OP_DISPATCH(OP_DONE); \
         } \
-        case FICL_OP_FMINUS: { \
+        VM_OP_LABEL(FMINUS) { \
             FICL_FLOAT f; \
             VM_CHECK_FSTACK_LOCAL(2, 1); \
             f = *--FSTACK_TOP; \
             FSTACK_TOP[-1] -= f; \
-            goto OP_DONE; \
+            VM_OP_DISPATCH(OP_DONE); \
         } \
-        case FICL_OP_FSTAR: { \
+        VM_OP_LABEL(FSTAR) { \
             FICL_FLOAT f; \
             VM_CHECK_FSTACK_LOCAL(2, 1); \
             f = *--FSTACK_TOP; \
             FSTACK_TOP[-1] *= f; \
-            goto OP_DONE; \
+            VM_OP_DISPATCH(OP_DONE); \
         } \
-        case FICL_OP_FSLASH: { \
+        VM_OP_LABEL(FSLASH) { \
             FICL_FLOAT f; \
             VM_CHECK_FSTACK_LOCAL(2, 1); \
             f = *--FSTACK_TOP; \
             FSTACK_TOP[-1] /= f; \
-            goto OP_DONE; \
+            VM_OP_DISPATCH(OP_DONE); \
         } \
-        case FICL_OP_FNEGATE: { \
+        VM_OP_LABEL(FNEGATE) { \
             VM_CHECK_FSTACK_LOCAL(1, 1); \
             FSTACK_TOP[-1] = -FSTACK_TOP[-1]; \
-            goto OP_DONE; \
+            VM_OP_DISPATCH(OP_DONE); \
         } \
-        case FICL_OP_FABS: { \
+        VM_OP_LABEL(FABS) { \
             VM_CHECK_FSTACK_LOCAL(1, 1); \
             FSTACK_TOP[-1] = (FICL_FLOAT)fabs((double)FSTACK_TOP[-1]); \
-            goto OP_DONE; \
+            VM_OP_DISPATCH(OP_DONE); \
         } \
-        case FICL_OP_FMAX: { \
+        VM_OP_LABEL(FMAX) { \
             FICL_FLOAT f; \
             VM_CHECK_FSTACK_LOCAL(2, 1); \
             f = *--FSTACK_TOP; \
             if (FSTACK_TOP[-1] < f) \
                 FSTACK_TOP[-1] = f; \
-            goto OP_DONE; \
+            VM_OP_DISPATCH(OP_DONE); \
         } \
-        case FICL_OP_FMIN: { \
+        VM_OP_LABEL(FMIN) { \
             FICL_FLOAT f; \
             VM_CHECK_FSTACK_LOCAL(2, 1); \
             f = *--FSTACK_TOP; \
             if (FSTACK_TOP[-1] > f) \
                 FSTACK_TOP[-1] = f; \
-            goto OP_DONE; \
+            VM_OP_DISPATCH(OP_DONE); \
         } \
-        case FICL_OP_FPLUS_STORE: { \
+        VM_OP_LABEL(FPLUS_STORE) { \
             VM_CHECK_STACK_LOCAL(1, 0); \
             VM_CHECK_FSTACK_LOCAL(1, 0); \
             { \
                 FICL_FLOAT *addr = (FICL_FLOAT *)(--dataTop)->p; \
                 *addr += *--FSTACK_TOP; \
             } \
-            goto OP_DONE; \
+            VM_OP_DISPATCH(OP_DONE); \
         } \
-        case FICL_OP_FFETCH: { \
+        VM_OP_LABEL(FFETCH) { \
             VM_CHECK_STACK_LOCAL(1, 0); \
             VM_CHECK_FSTACK_LOCAL(0, 1); \
             FSTACK_TOP[0] = *(FICL_FLOAT *)(--dataTop)->p; \
             FSTACK_TOP++; \
-            goto OP_DONE; \
+            VM_OP_DISPATCH(OP_DONE); \
         } \
-        case FICL_OP_FSTORE: { \
+        VM_OP_LABEL(FSTORE) { \
             VM_CHECK_STACK_LOCAL(1, 0); \
             VM_CHECK_FSTACK_LOCAL(1, 0); \
             *(FICL_FLOAT *)(--dataTop)->p = *--FSTACK_TOP; \
-            goto OP_DONE; \
+            VM_OP_DISPATCH(OP_DONE); \
         } \
-        case FICL_OP_F0LESS: { \
+        VM_OP_LABEL(F0LESS) { \
             VM_CHECK_STACK_LOCAL(0, 1); \
             VM_CHECK_FSTACK_LOCAL(1, 0); \
             dataTop->u = FICL_BOOL(*--FSTACK_TOP < 0); \
             dataTop++; \
-            goto OP_DONE; \
+            VM_OP_DISPATCH(OP_DONE); \
         } \
-        case FICL_OP_F0EQUALS: { \
+        VM_OP_LABEL(F0EQUALS) { \
             VM_CHECK_STACK_LOCAL(0, 1); \
             VM_CHECK_FSTACK_LOCAL(1, 0); \
             dataTop->u = FICL_BOOL(*--FSTACK_TOP == 0); \
             dataTop++; \
-            goto OP_DONE; \
+            VM_OP_DISPATCH(OP_DONE); \
         } \
-        case FICL_OP_F0GREATER: { \
+        VM_OP_LABEL(F0GREATER) { \
             VM_CHECK_STACK_LOCAL(0, 1); \
             VM_CHECK_FSTACK_LOCAL(1, 0); \
             dataTop->u = FICL_BOOL(*--FSTACK_TOP > 0); \
             dataTop++; \
-            goto OP_DONE; \
+            VM_OP_DISPATCH(OP_DONE); \
         } \
-        case FICL_OP_FLESS: { \
+        VM_OP_LABEL(FLESS) { \
             FICL_FLOAT f; \
             VM_CHECK_STACK_LOCAL(0, 1); \
             VM_CHECK_FSTACK_LOCAL(2, 0); \
             f = *--FSTACK_TOP; \
             dataTop->u = FICL_BOOL(*--FSTACK_TOP < f); \
             dataTop++; \
-            goto OP_DONE; \
+            VM_OP_DISPATCH(OP_DONE); \
         } \
-        case FICL_OP_FGREATER: { \
+        VM_OP_LABEL(FGREATER) { \
             FICL_FLOAT f; \
             VM_CHECK_STACK_LOCAL(0, 1); \
             VM_CHECK_FSTACK_LOCAL(2, 0); \
             f = *--FSTACK_TOP; \
             dataTop->u = FICL_BOOL(*--FSTACK_TOP > f); \
             dataTop++; \
-            goto OP_DONE; \
+            VM_OP_DISPATCH(OP_DONE); \
         } \
-        case FICL_OP_FCLOSE: { \
+        VM_OP_LABEL(FCLOSE) { \
             FICL_FLOAT diff; \
             FICL_FLOAT f1; \
             FICL_FLOAT f2; \
@@ -669,9 +710,9 @@
             diff = (FICL_FLOAT)fabs((double)(f2 - f1)); \
             dataTop->u = FICL_BOOL(diff < (2 * FICL_FLOAT_EPSILON)); \
             dataTop++; \
-            goto OP_DONE; \
+            VM_OP_DISPATCH(OP_DONE); \
         } \
-        case FICL_OP_FEQUAL: { \
+        VM_OP_LABEL(FEQUAL) { \
             FICL_FLOAT x; \
             FICL_FLOAT y; \
             VM_CHECK_STACK_LOCAL(0, 1); \
@@ -680,63 +721,63 @@
             x = *--FSTACK_TOP; \
             dataTop->u = FICL_BOOL(x == y); \
             dataTop++; \
-            goto OP_DONE; \
+            VM_OP_DISPATCH(OP_DONE); \
         } \
-        case FICL_OP_FDEPTH: { \
+        VM_OP_LABEL(FDEPTH) { \
             VM_CHECK_STACK_LOCAL(0, 1); \
             dataTop->i = (FSTACK_TOP - pVM->fStack->base); \
             dataTop++; \
-            goto OP_DONE; \
+            VM_OP_DISPATCH(OP_DONE); \
         } \
-        case FICL_OP_S_TO_F: { \
+        VM_OP_LABEL(S_TO_F) { \
             VM_CHECK_STACK_LOCAL(1, 0); \
             VM_CHECK_FSTACK_LOCAL(0, 1); \
             *FSTACK_TOP++ = (FICL_FLOAT)(--dataTop)->i; \
-            goto OP_DONE; \
+            VM_OP_DISPATCH(OP_DONE); \
         } \
-        case FICL_OP_F_TO_S: { \
+        VM_OP_LABEL(F_TO_S) { \
             VM_CHECK_STACK_LOCAL(0, 1); \
             VM_CHECK_FSTACK_LOCAL(1, 0); \
             dataTop->i = (FICL_INT)(*--FSTACK_TOP); \
             dataTop++; \
-            goto OP_DONE; \
+            VM_OP_DISPATCH(OP_DONE); \
         } \
-        case FICL_OP_FPLUS_I: { \
+        VM_OP_LABEL(FPLUS_I) { \
             VM_CHECK_STACK_LOCAL(1, 0); \
             VM_CHECK_FSTACK_LOCAL(1, 1); \
             FSTACK_TOP[-1] += (FICL_FLOAT)(--dataTop)->i; \
-            goto OP_DONE; \
+            VM_OP_DISPATCH(OP_DONE); \
         } \
-        case FICL_OP_FMINUS_I: { \
+        VM_OP_LABEL(FMINUS_I) { \
             VM_CHECK_STACK_LOCAL(1, 0); \
             VM_CHECK_FSTACK_LOCAL(1, 1); \
             FSTACK_TOP[-1] -= (FICL_FLOAT)(--dataTop)->i; \
-            goto OP_DONE; \
+            VM_OP_DISPATCH(OP_DONE); \
         } \
-        case FICL_OP_FSTAR_I: { \
+        VM_OP_LABEL(FSTAR_I) { \
             VM_CHECK_STACK_LOCAL(1, 0); \
             VM_CHECK_FSTACK_LOCAL(1, 1); \
             FSTACK_TOP[-1] *= (FICL_FLOAT)(--dataTop)->i; \
-            goto OP_DONE; \
+            VM_OP_DISPATCH(OP_DONE); \
         } \
-        case FICL_OP_FSLASH_I: { \
+        VM_OP_LABEL(FSLASH_I) { \
             VM_CHECK_STACK_LOCAL(1, 0); \
             VM_CHECK_FSTACK_LOCAL(1, 1); \
             FSTACK_TOP[-1] /= (FICL_FLOAT)(--dataTop)->i; \
-            goto OP_DONE; \
+            VM_OP_DISPATCH(OP_DONE); \
         } \
-        case FICL_OP_I_MINUS_F: { \
+        VM_OP_LABEL(I_MINUS_F) { \
             VM_CHECK_STACK_LOCAL(1, 0); \
             VM_CHECK_FSTACK_LOCAL(1, 1); \
             FSTACK_TOP[-1] = (FICL_FLOAT)(--dataTop)->i - FSTACK_TOP[-1]; \
-            goto OP_DONE; \
+            VM_OP_DISPATCH(OP_DONE); \
         } \
-        case FICL_OP_I_SLASH_F: { \
+        VM_OP_LABEL(I_SLASH_F) { \
             VM_CHECK_STACK_LOCAL(1, 0); \
             VM_CHECK_FSTACK_LOCAL(1, 1); \
             FSTACK_TOP[-1] = (FICL_FLOAT)(--dataTop)->i / FSTACK_TOP[-1]; \
-            goto OP_DONE; \
-        } \
+            VM_OP_DISPATCH(OP_DONE); \
+        }
 /* FICL_OP_FCONSTANT is handled inline in vmExecute only (uses pWord->param).
 ** In the inner loop, FCONSTANT words are compiled as FICL_OP_FLIT. */
 #else
@@ -747,139 +788,145 @@
 /* Sync VM state before throwing so stacks and ip are consistent.
 ** Only used at backward branches - the sole path where an inlined
 ** endless loop can be interrupted without a non-inlined word call. */
-#define VM_CHECK_INTERRUPT(pVM, dataTop, ip) \
+#define VM_CHECK_INTERRUPT(pVM, dataTop, returnTop, ip) \
     do { \
-        if ((pVM)->interrupt) { \
+        if (FICL_UNLIKELY((pVM)->interrupt)) { \
             (pVM)->interrupt = 0; \
             (pVM)->pStack->sp = (dataTop); \
+            rStack->sp = (returnTop); \
+            IF_FLOAT((pVM)->fStack->sp = (floatTop);) \
             (pVM)->ip = (ip); \
             vmThrow((pVM), VM_INTERRUPT); \
         } \
     } while (0)
 #else
-#define VM_CHECK_INTERRUPT(pVM, dataTop, ip) ((void)0)
+#define VM_CHECK_INTERRUPT(pVM, dataTop, returnTop, ip) ((void)0)
 #endif
 
 /* VM_OP_CASES_IP: inline opcodes that access ip or imm.  All branch offsets
 ** and literal values now live in the imm field (high bits of the opcode cell).
 ** ip has already been incremented past the opcode cell before dispatch. */
 #define VM_OP_CASES_IP(OP_DONE) \
-    case FICL_OP_BRANCH: { \
+    VM_OP_LABEL(BRANCH) { \
+        FICL_INT imm = BC_IMM(bc); \
         ip += imm; \
-        if (imm < 0) VM_CHECK_INTERRUPT(pVM, dataTop, ip); \
-        goto OP_DONE; \
+        if (imm < 0) VM_CHECK_INTERRUPT(pVM, dataTop, returnTop, ip); \
+        VM_OP_DISPATCH(OP_DONE); \
     } \
-    case FICL_OP_BRANCH0: { \
+    VM_OP_LABEL(BRANCH0) { \
         VM_CHECK_STACK_LOCAL(1, 0); \
         u = (--dataTop)->u; \
-        if (!u) { \
-            ip += imm; \
-            if (imm < 0) VM_CHECK_INTERRUPT(pVM, dataTop, ip); \
+        if (u) { \
+            VM_OP_DISPATCH(OP_DONE); \
         } \
-        goto OP_DONE; \
+        { \
+            FICL_INT imm = BC_IMM(bc); \
+            ip += imm; \
+            if (imm < 0) VM_CHECK_INTERRUPT(pVM, dataTop, returnTop, ip); \
+        } \
+        VM_OP_DISPATCH(OP_DONE); \
     } \
-    case FICL_OP_DO: { \
+    VM_OP_LABEL(DO) { \
         CELL index; \
         CELL limit; \
         VM_CHECK_STACK_LOCAL(2, 0); \
-        *pVM->rStack->sp++ = *ip; /* absolute leave target cell */ \
+        *returnTop++ = *ip; /* absolute leave target cell */ \
         ip += 1; \
         index = *--dataTop; \
         limit = *--dataTop; \
-        *pVM->rStack->sp++ = limit; \
-        *pVM->rStack->sp++ = index; \
-        goto OP_DONE; \
+        *returnTop++ = limit; \
+        *returnTop++ = index; \
+        VM_OP_DISPATCH(OP_DONE); \
     } \
-    case FICL_OP_QDO: { \
+    VM_OP_LABEL(QDO) { \
         CELL index; \
         CELL limit; \
         VM_CHECK_STACK_LOCAL(2, 0); \
-        *pVM->rStack->sp++ = *ip; /* absolute leave target cell */ \
+        *returnTop++ = *ip; /* absolute leave target cell */ \
         ip += 1; \
         index = *--dataTop; \
         limit = *--dataTop; \
         if (limit.u == index.u) { \
-            ip = (IPTYPE)(--pVM->rStack->sp)->p; \
+            ip = (IPTYPE)(--returnTop)->p; \
         } else { \
-            *pVM->rStack->sp++ = limit; \
-            *pVM->rStack->sp++ = index; \
+            *returnTop++ = limit; \
+            *returnTop++ = index; \
         } \
-        goto OP_DONE; \
+        VM_OP_DISPATCH(OP_DONE); \
     } \
-    case FICL_OP_LOOP: { \
-        FICL_INT index = pVM->rStack->sp[-1].i; \
-        FICL_INT limit = pVM->rStack->sp[-2].i; \
-        index++; \
+    VM_OP_LABEL(LOOP) { \
+        FICL_INT index = (FICL_INT)(returnTop[-1].u + 1u); \
+        FICL_INT limit = returnTop[-2].i; \
         if (index >= limit) { \
-            pVM->rStack->sp -= 3; \
-        } else { \
-            pVM->rStack->sp[-1].i = index; \
-            ip += imm; \
-            VM_CHECK_INTERRUPT(pVM, dataTop, ip); \
+            returnTop -= 3; \
+            VM_OP_DISPATCH(OP_DONE); \
         } \
-        goto OP_DONE; \
+        returnTop[-1].i = index; \
+        ip += BC_IMM(bc); \
+        VM_CHECK_INTERRUPT(pVM, dataTop, returnTop, ip); \
+        VM_OP_DISPATCH(OP_DONE); \
     } \
-    case FICL_OP_PLOOP: { \
-        FICL_INT index; \
-        FICL_INT limit; \
-        FICL_INT increment; \
+    VM_OP_LABEL(PLOOP) { \
+        FICL_UNS index; \
+        FICL_UNS limit; \
+        FICL_UNS increment; \
         int flag; \
         VM_CHECK_STACK_LOCAL(1, 0); \
-        index = pVM->rStack->sp[-1].i; \
-        limit = pVM->rStack->sp[-2].i; \
-        increment = (--dataTop)->i; \
+        index = returnTop[-1].u; \
+        limit = returnTop[-2].u; \
+        increment = (--dataTop)->u; \
         { \
-            FICL_INT oldOffset = index - limit; \
-            FICL_INT newOffset = oldOffset + increment; \
-            flag = ((oldOffset ^ newOffset) & (increment ^ oldOffset)) < 0; \
+            FICL_UNS oldOffset = index - limit; \
+            FICL_UNS newOffset = oldOffset + increment; \
+            flag = (((oldOffset ^ newOffset) & (increment ^ oldOffset)) & CELL_HI_BIT) != 0; \
         } \
         index += increment; \
         if (flag) { \
-            pVM->rStack->sp -= 3; \
+            returnTop -= 3; \
         } else { \
-            pVM->rStack->sp[-1].i = index; \
-            ip += imm; \
-            VM_CHECK_INTERRUPT(pVM, dataTop, ip); \
+            returnTop[-1].u = index; \
+            ip += BC_IMM(bc); \
+            VM_CHECK_INTERRUPT(pVM, dataTop, returnTop, ip); \
         } \
-        goto OP_DONE; \
+        VM_OP_DISPATCH(OP_DONE); \
     } \
-    case FICL_OP_LIT: { \
+    VM_OP_LABEL(LIT) { \
         VM_CHECK_STACK_LOCAL(0, 1); \
-        (dataTop++)->i = imm; \
-        goto OP_DONE; \
+        (dataTop++)->i = BC_IMM(bc); \
+        VM_OP_DISPATCH(OP_DONE); \
     } \
-    case FICL_OP_WIDLIT: { \
+    VM_OP_LABEL(WIDLIT) { \
         VM_CHECK_STACK_LOCAL(0, 1); \
         *dataTop++ = *ip++; \
-        goto OP_DONE; \
+        VM_OP_DISPATCH(OP_DONE); \
     } \
-    case FICL_OP_ADDRLIT: { \
+    VM_OP_LABEL(ADDRLIT) { \
         VM_CHECK_STACK_LOCAL(0, 1); \
-        (dataTop++)->p = pVM->pSys->dp->dict + imm; \
-        goto OP_DONE; \
+        (dataTop++)->p = dictBase + BC_IMM(bc); \
+        VM_OP_DISPATCH(OP_DONE); \
     } \
-    case FICL_OP_VALUE: { \
+    VM_OP_LABEL(VALUE) { \
         VM_CHECK_STACK_LOCAL(0, 1); \
-        *dataTop++ = pVM->pSys->dp->dict[imm]; \
-        goto OP_DONE; \
+        *dataTop++ = dictBase[BC_IMM(bc)]; \
+        VM_OP_DISPATCH(OP_DONE); \
     } \
-    case FICL_OP_2LIT: { \
+    VM_OP_LABEL(2LIT) { \
         VM_CHECK_STACK_LOCAL(0, 2); \
         dataTop[0] = ip[0]; \
         dataTop[1] = ip[1]; \
         dataTop += 2; \
         ip += 2; \
-        goto OP_DONE; \
+        VM_OP_DISPATCH(OP_DONE); \
     } \
-    case FICL_OP_EXIT: { \
-        ip = (IPTYPE)(--pVM->rStack->sp)->p; \
-        goto OP_DONE; \
+    VM_OP_LABEL(EXIT) { \
+        ip = (IPTYPE)(--returnTop)->p; \
+        VM_OP_DISPATCH(OP_DONE); \
     } \
-    case FICL_OP_SEMI: { \
-        ip = (IPTYPE)(--pVM->rStack->sp)->p; \
-        goto OP_DONE; \
+    VM_OP_LABEL(SEMI) { \
+        ip = (IPTYPE)(--returnTop)->p; \
+        VM_OP_DISPATCH(OP_DONE); \
     } \
-    case FICL_OP_OF: { \
+    VM_OP_LABEL(OF) { \
         FICL_UNS a, b; \
         VM_CHECK_STACK_LOCAL(2, 1); \
         a = (--dataTop)->u; \
@@ -887,33 +934,33 @@
         if (a == b) { \
             dataTop--; \
         } else { \
-            ip += imm; \
+            ip += BC_IMM(bc); \
         } \
-        goto OP_DONE; \
+        VM_OP_DISPATCH(OP_DONE); \
     } \
-    case FICL_OP_LEAVE: { \
-        pVM->rStack->sp -= 2; \
-        ip = (IPTYPE)(--pVM->rStack->sp)->p; \
-        goto OP_DONE; \
+    VM_OP_LABEL(LEAVE) { \
+        returnTop -= 2; \
+        ip = (IPTYPE)(--returnTop)->p; \
+        VM_OP_DISPATCH(OP_DONE); \
     } \
-    case FICL_OP_UNLOOP: { \
-        pVM->rStack->sp -= 3; \
-        goto OP_DONE; \
+    VM_OP_LABEL(UNLOOP) { \
+        returnTop -= 3; \
+        VM_OP_DISPATCH(OP_DONE); \
     } \
-    case FICL_OP_COLON: { \
-        *pVM->rStack->sp++ = (CELL){.p = ip}; \
-        ip = pVM->pSys->dp->dict + imm; \
-        goto OP_DONE; \
+    VM_OP_LABEL(COLON) { \
+        *returnTop++ = (CELL){.p = ip}; \
+        ip = dictBase + BC_IMM(bc); \
+        VM_OP_DISPATCH(OP_DONE); \
     } \
-    case FICL_OP_DOES_CALL: { \
+    VM_OP_LABEL(DOES_CALL) { \
         FICL_WORD *_pFW = (FICL_WORD *)(ip++)->p; \
         VM_CHECK_STACK_LOCAL(0, 1); \
         (dataTop++)->p = _pFW->param + 1; \
-        *pVM->rStack->sp++ = (CELL){.p = ip}; \
+        *returnTop++ = (CELL){.p = ip}; \
         ip = (IPTYPE)(_pFW->param[0].p); \
-        goto OP_DONE; \
+        VM_OP_DISPATCH(OP_DONE); \
     } \
-    case FICL_OP_STRINGLIT: { \
+    VM_OP_LABEL(STRINGLIT) { \
         FICL_STRING *_sp = (FICL_STRING *)(ip); \
         char *_cp; \
         VM_CHECK_STACK_LOCAL(0, 2); \
@@ -922,27 +969,27 @@
         (dataTop++)->u = _sp->count; \
         _cp += _sp->count + 1; \
         ip = (IPTYPE)alignPtr(_cp); \
-        goto OP_DONE; \
+        VM_OP_DISPATCH(OP_DONE); \
     } \
-    case FICL_OP_CSTRINGLIT: { \
+    VM_OP_LABEL(CSTRINGLIT) { \
         FICL_STRING *_sp = (FICL_STRING *)(ip); \
         char *_cp = _sp->text; \
         _cp += _sp->count + 1; \
         ip = (IPTYPE)alignPtr(_cp); \
         VM_CHECK_STACK_LOCAL(0, 1); \
         (dataTop++)->p = _sp; \
-        goto OP_DONE; \
+        VM_OP_DISPATCH(OP_DONE); \
     }
 
 #if FICL_WANT_FLOAT
 #define VM_OP_CASES_FLIT(OP_DONE) \
-    case FICL_OP_FLIT: { \
+    VM_OP_LABEL(FLIT) { \
         FICL_FLOAT _f; \
         VM_CHECK_FSTACK_LOCAL(0, 1); \
         memcpy(&_f, ip, sizeof(_f)); \
         *floatTop++ = _f; \
         ip += FICL_FLOAT_CELLS; \
-        goto OP_DONE; \
+        VM_OP_DISPATCH(OP_DONE); \
     }
 #else
 #define VM_OP_CASES_FLIT(OP_DONE)
@@ -979,26 +1026,28 @@
 /* VM_OP_CASES_USER: used in the inner loop - USER index is in the imm field. */
 #if FICL_WANT_USER
 #define VM_OP_CASES_USER(OP_DONE) \
-    case FICL_OP_USER: { \
+    VM_OP_LABEL(USER) { \
         VM_CHECK_STACK_LOCAL(0, 1); \
-        (dataTop++)->p = &pVM->user[imm]; \
-        goto OP_DONE; \
+        (dataTop++)->p = &pVM->user[BC_IMM(bc)]; \
+        VM_OP_DISPATCH(OP_DONE); \
     }
 #else
 #define VM_OP_CASES_USER(OP_DONE)
 #endif
 
 #define VM_OP_CASES_STEP_BREAK(OP_DONE) \
-    case FICL_OP_STEP_BREAK: { \
+    VM_OP_LABEL(STEP_BREAK) { \
         pVM->pStack->sp = dataTop; \
+        rStack->sp = returnTop; \
         pVM->ip = ip; \
         IF_FLOAT(pVM->fStack->sp = floatTop;) \
         pVM->runningWord = pVM->pSys->pStepBreak; \
         pVM->pSys->pStepBreak->code(pVM); \
         ip = pVM->ip; \
         dataTop = pVM->pStack->sp; \
+        returnTop = rStack->sp; \
         IF_FLOAT(floatTop = pVM->fStack->sp;) \
-        goto OP_DONE; \
+        VM_OP_DISPATCH(OP_DONE); \
     }
 
 #define VM_OP_SWITCH_INNER(OP_DONE) \
@@ -1101,7 +1150,12 @@ void vmExecute(FICL_VM *pVM, FICL_WORD *pWord)
     if (pWord->opcode != FICL_OP_CALL)
     {
         CELL *dataTop = pVM->pStack->sp;
-        CELL *returnTop = pVM->rStack->sp;
+        CELL * const dataBase = pVM->pStack->base;
+#if FICL_ROBUST > 1
+        CELL * const dataLimit = dataBase + pVM->pStack->nCells;
+#endif
+        FICL_STACK * const rStack = pVM->rStack;
+        CELL *returnTop = rStack->sp;
 #if FICL_WANT_FLOAT
         FICL_FLOAT *floatTop = pVM->fStack->sp;
 #endif
@@ -1147,7 +1201,7 @@ void vmExecute(FICL_VM *pVM, FICL_WORD *pWord)
 
 OP_DONE:
         pVM->pStack->sp = dataTop;
-        pVM->rStack->sp = returnTop;
+        rStack->sp = returnTop;
 #if FICL_WANT_FLOAT
         pVM->fStack->sp = floatTop;
 #endif
@@ -1166,7 +1220,13 @@ void vmStep(FICL_VM *pVM)
 {
     FICL_WORD *pWord;
     CELL *dataTop = pVM->pStack->sp;
-    /* returnTop removed - return stack accessed directly via pVM->rStack->sp for reduced register pressure */
+    CELL * const dataBase = pVM->pStack->base;
+#if FICL_ROBUST > 1
+    CELL * const dataLimit = dataBase + pVM->pStack->nCells;
+#endif
+    FICL_STACK * const rStack = pVM->rStack;
+    CELL *returnTop = rStack->sp;
+    CELL * const dictBase = pVM->pSys->dp->dict;
 #if FICL_WANT_FLOAT
     FICL_FLOAT *floatTop = pVM->fStack->sp;
 #endif
@@ -1176,12 +1236,10 @@ void vmStep(FICL_VM *pVM)
     FICL_UNS u;
     CELL c, c2;
     CELL bc;
-    FICL_INT imm;
     FICL_OPCODE opcode;
 
     bc = *ip++;
-    imm = bc.i >> 8;
-    opcode = (FICL_OPCODE)(bc.u & 0xFF);
+    opcode = BC_OP(bc);
 
     if (opcode != FICL_OP_CALL)
     {
@@ -1191,7 +1249,7 @@ void vmStep(FICL_VM *pVM)
     pWord = (FICL_WORD *)(ip++)->p;
     pVM->runningWord = pWord;
     pVM->pStack->sp = dataTop;
-    /* pVM->rStack->sp not synced - already accessed directly in operations */
+    rStack->sp = returnTop;
 #if FICL_WANT_FLOAT
     pVM->fStack->sp = floatTop;
 #endif
@@ -1203,13 +1261,208 @@ void vmStep(FICL_VM *pVM)
 
 OP_DONE:
     pVM->pStack->sp = dataTop;
-    /* pVM->rStack->sp not synced - already accessed directly in operations */
+    rStack->sp = returnTop;
 #if FICL_WANT_FLOAT
     pVM->fStack->sp = floatTop;
 #endif
     pVM->ip = ip;
     return;
 }
+
+
+#if FICL_USE_COMPUTED_GOTO
+/*
+** Positional dispatch-table manifest matching FICL_OPCODE in ficl.h.
+** Using positional initialization avoids C99 array designators (rejected by
+** C++20 / g++), while the generated enum + static_asserts enforce exact 1:1
+** correspondence with FICL_OPCODE at compile time.
+*/
+#define VM_DISPATCH_ENTRIES_PRE_USER(E) \
+    E(FICL_OP_CALL,          CALL) \
+    E(FICL_OP_DUP,           DUP) \
+    E(FICL_OP_DROP,          DROP) \
+    E(FICL_OP_SWAP,          SWAP) \
+    E(FICL_OP_OVER,          OVER) \
+    E(FICL_OP_ROT,           ROT) \
+    E(FICL_OP_MINUS_ROT,     MINUS_ROT) \
+    E(FICL_OP_PICK,          PICK) \
+    E(FICL_OP_ROLL,          ROLL) \
+    E(FICL_OP_MINUS_ROLL,    MINUS_ROLL) \
+    E(FICL_OP_2DUP,          2DUP) \
+    E(FICL_OP_2DROP,         2DROP) \
+    E(FICL_OP_2SWAP,         2SWAP) \
+    E(FICL_OP_2OVER,         2OVER) \
+    E(FICL_OP_QUESTION_DUP,  QUESTION_DUP) \
+    E(FICL_OP_FETCH,         FETCH) \
+    E(FICL_OP_STORE,         STORE) \
+    E(FICL_OP_2FETCH,        2FETCH) \
+    E(FICL_OP_2STORE,        2STORE) \
+    E(FICL_OP_PLUS_STORE,    PLUS_STORE) \
+    E(FICL_OP_C_FETCH,       C_FETCH) \
+    E(FICL_OP_C_STORE,       C_STORE) \
+    E(FICL_OP_W_FETCH,       W_FETCH) \
+    E(FICL_OP_W_STORE,       W_STORE) \
+    E(FICL_OP_PLUS,          PLUS) \
+    E(FICL_OP_MINUS,         MINUS) \
+    E(FICL_OP_STAR,          STAR) \
+    E(FICL_OP_SLASH,         SLASH) \
+    E(FICL_OP_MOD,           MOD) \
+    E(FICL_OP_SLASH_MOD,     SLASH_MOD) \
+    E(FICL_OP_STAR_SLASH,    STAR_SLASH) \
+    E(FICL_OP_STAR_SLASH_MOD, STAR_SLASH_MOD) \
+    E(FICL_OP_ONE_PLUS,      ONE_PLUS) \
+    E(FICL_OP_ONE_MINUS,     ONE_MINUS) \
+    E(FICL_OP_TWO_STAR,      TWO_STAR) \
+    E(FICL_OP_TWO_SLASH,     TWO_SLASH) \
+    E(FICL_OP_NEGATE,        NEGATE) \
+    E(FICL_OP_MAX,           MAX) \
+    E(FICL_OP_MIN,           MIN) \
+    E(FICL_OP_ZERO_LESS,     ZERO_LESS) \
+    E(FICL_OP_ZERO_EQUALS,   ZERO_EQUALS) \
+    E(FICL_OP_ZERO_GREATER,  ZERO_GREATER) \
+    E(FICL_OP_LESS,          LESS) \
+    E(FICL_OP_EQUALS,        EQUALS) \
+    E(FICL_OP_GREATER,       GREATER) \
+    E(FICL_OP_U_LESS,        U_LESS) \
+    E(FICL_OP_AND,           AND) \
+    E(FICL_OP_OR,            OR) \
+    E(FICL_OP_XOR,           XOR) \
+    E(FICL_OP_INVERT,        INVERT) \
+    E(FICL_OP_LSHIFT,        LSHIFT) \
+    E(FICL_OP_RSHIFT,        RSHIFT) \
+    E(FICL_OP_TO_R,          TO_R) \
+    E(FICL_OP_R_FROM,        R_FROM) \
+    E(FICL_OP_R_FETCH,       R_FETCH) \
+    E(FICL_OP_2TO_R,         2TO_R) \
+    E(FICL_OP_2R_FROM,       2R_FROM) \
+    E(FICL_OP_2R_FETCH,      2R_FETCH) \
+    E(FICL_OP_DEPTH,         DEPTH) \
+    E(FICL_OP_BRANCH,        BRANCH) \
+    E(FICL_OP_BRANCH0,       BRANCH0) \
+    E(FICL_OP_DO,            DO) \
+    E(FICL_OP_QDO,           QDO) \
+    E(FICL_OP_LOOP,          LOOP) \
+    E(FICL_OP_PLOOP,         PLOOP) \
+    E(FICL_OP_LIT,           LIT) \
+    E(FICL_OP_2LIT,          2LIT) \
+    E(FICL_OP_EXIT,          EXIT) \
+    E(FICL_OP_SEMI,          SEMI) \
+    E(FICL_OP_OF,            OF) \
+    E(FICL_OP_LEAVE,         LEAVE) \
+    E(FICL_OP_UNLOOP,        UNLOOP) \
+    E(FICL_OP_COLON,         COLON) \
+    E(FICL_OP_CONSTANT,      UNEXPECTED) \
+    E(FICL_OP_2CONSTANT,     UNEXPECTED) \
+    E(FICL_OP_VALUE,         VALUE) \
+    E(FICL_OP_CREATE,        UNEXPECTED) \
+    E(FICL_OP_DOES,          UNEXPECTED) \
+    E(FICL_OP_VARIABLE,      UNEXPECTED)
+
+#if FICL_WANT_USER
+    #define VM_DISPATCH_ENTRIES_USER(E) \
+        E(FICL_OP_USER,          USER)
+#else
+    #define VM_DISPATCH_ENTRIES_USER(E)
+#endif
+
+#define VM_DISPATCH_ENTRIES_MID(E) \
+    E(FICL_OP_STRINGLIT,     STRINGLIT) \
+    E(FICL_OP_CSTRINGLIT,    CSTRINGLIT)
+
+#if FICL_WANT_FLOAT
+    #define VM_DISPATCH_ENTRIES_FLOAT(E) \
+        E(FICL_OP_FCONSTANT,     UNEXPECTED) \
+        E(FICL_OP_FDUP,          FDUP) \
+        E(FICL_OP_FDROP,         FDROP) \
+        E(FICL_OP_FSWAP,         FSWAP) \
+        E(FICL_OP_FOVER,         FOVER) \
+        E(FICL_OP_FROT,          FROT) \
+        E(FICL_OP_FMINUS_ROT,    FMINUS_ROT) \
+        E(FICL_OP_FPICK,         FPICK) \
+        E(FICL_OP_FROLL,         FROLL) \
+        E(FICL_OP_FMINUS_ROLL,   FMINUS_ROLL) \
+        E(FICL_OP_F2DUP,         F2DUP) \
+        E(FICL_OP_F2DROP,        F2DROP) \
+        E(FICL_OP_F2SWAP,        F2SWAP) \
+        E(FICL_OP_F2OVER,        F2OVER) \
+        E(FICL_OP_FQUESTION_DUP, FQUESTION_DUP) \
+        E(FICL_OP_FPLUS,         FPLUS) \
+        E(FICL_OP_FMINUS,        FMINUS) \
+        E(FICL_OP_FSTAR,         FSTAR) \
+        E(FICL_OP_FSLASH,        FSLASH) \
+        E(FICL_OP_FNEGATE,       FNEGATE) \
+        E(FICL_OP_FABS,          FABS) \
+        E(FICL_OP_FMAX,          FMAX) \
+        E(FICL_OP_FMIN,          FMIN) \
+        E(FICL_OP_FPLUS_STORE,   FPLUS_STORE) \
+        E(FICL_OP_FFETCH,        FFETCH) \
+        E(FICL_OP_FSTORE,        FSTORE) \
+        E(FICL_OP_F0LESS,        F0LESS) \
+        E(FICL_OP_F0EQUALS,      F0EQUALS) \
+        E(FICL_OP_F0GREATER,     F0GREATER) \
+        E(FICL_OP_FLESS,         FLESS) \
+        E(FICL_OP_FCLOSE,        FCLOSE) \
+        E(FICL_OP_FEQUAL,        FEQUAL) \
+        E(FICL_OP_FGREATER,      FGREATER) \
+        E(FICL_OP_FDEPTH,        FDEPTH) \
+        E(FICL_OP_S_TO_F,        S_TO_F) \
+        E(FICL_OP_F_TO_S,        F_TO_S) \
+        E(FICL_OP_FPLUS_I,       FPLUS_I) \
+        E(FICL_OP_FMINUS_I,      FMINUS_I) \
+        E(FICL_OP_FSTAR_I,       FSTAR_I) \
+        E(FICL_OP_FSLASH_I,      FSLASH_I) \
+        E(FICL_OP_I_MINUS_F,     I_MINUS_F) \
+        E(FICL_OP_I_SLASH_F,     I_SLASH_F)
+    #define VM_DISPATCH_ENTRIES_FLIT(E) \
+        E(FICL_OP_FLIT,          FLIT)
+#else
+    #define VM_DISPATCH_ENTRIES_FLOAT(E)
+    #define VM_DISPATCH_ENTRIES_FLIT(E)
+#endif
+
+#define VM_DISPATCH_ENTRIES_EXT(E) \
+    E(FICL_OP_ADDRLIT,       ADDRLIT) \
+    E(FICL_OP_WIDLIT,        WIDLIT) \
+    E(FICL_OP_DOES_CALL,     DOES_CALL)
+
+#define VM_DISPATCH_ENTRIES_END(E) \
+    E(FICL_OP_STEP_BREAK,    STEP_BREAK)
+
+#define VM_DISPATCH_ALL(E) \
+    VM_DISPATCH_ENTRIES_PRE_USER(E) \
+    VM_DISPATCH_ENTRIES_USER(E) \
+    VM_DISPATCH_ENTRIES_MID(E) \
+    VM_DISPATCH_ENTRIES_FLOAT(E) \
+    VM_DISPATCH_ENTRIES_EXT(E) \
+    VM_DISPATCH_ENTRIES_FLIT(E) \
+    VM_DISPATCH_ENTRIES_END(E)
+
+#define VM_DT_ENUM(op, lbl)   VM_DT_IDX_##op,
+#define VM_DT_ASSERT(op, lbl) static_assert((int)VM_DT_IDX_##op == (int)op, "dispatch table order mismatch: " #op);
+#define VM_DT_ADDR(op, lbl)   &&L_FICL_OP_##lbl,
+
+#define VM_DT_PAD_1   &&L_FICL_OP_UNEXPECTED,
+#define VM_DT_PAD_2   VM_DT_PAD_1  VM_DT_PAD_1
+#define VM_DT_PAD_4   VM_DT_PAD_2  VM_DT_PAD_2
+#define VM_DT_PAD_8   VM_DT_PAD_4  VM_DT_PAD_4
+#define VM_DT_PAD_16  VM_DT_PAD_8  VM_DT_PAD_8
+#define VM_DT_PAD_32  VM_DT_PAD_16 VM_DT_PAD_16
+#define VM_DT_PAD_64  VM_DT_PAD_32 VM_DT_PAD_32
+
+/* Pad positional dispatchTable[] to cover all 256 possible 8-bit opcodes. */
+#define VM_DT_PAD_BASE \
+    VM_DT_PAD_64 VM_DT_PAD_32 VM_DT_PAD_16 VM_DT_PAD_8 VM_DT_PAD_4 VM_DT_PAD_2 VM_DT_PAD_1
+#if !FICL_WANT_USER
+    #define VM_DT_PAD_USER VM_DT_PAD_1
+#else
+    #define VM_DT_PAD_USER
+#endif
+#if !FICL_WANT_FLOAT
+    #define VM_DT_PAD_FLOAT VM_DT_PAD_32 VM_DT_PAD_8 VM_DT_PAD_2 VM_DT_PAD_1
+#else
+    #define VM_DT_PAD_FLOAT
+#endif
+#endif /* FICL_USE_COMPUTED_GOTO */
 
 
 /**************************************************************************
@@ -1222,7 +1475,13 @@ void vmInnerLoop(FICL_VM *pVM)
 {
     FICL_WORD *pWord;
     CELL *dataTop = pVM->pStack->sp;
-    /* returnTop removed - return stack accessed directly via pVM->rStack->sp for reduced register pressure */
+    CELL * const dataBase = pVM->pStack->base;
+#if FICL_ROBUST > 1
+    CELL * const dataLimit = dataBase + pVM->pStack->nCells;
+#endif
+    FICL_STACK * const rStack = pVM->rStack;
+    CELL *returnTop = rStack->sp;
+    CELL * const dictBase = pVM->pSys->dp->dict;
 #if FICL_WANT_FLOAT
     FICL_FLOAT *floatTop = pVM->fStack->sp;
 #endif
@@ -1232,21 +1491,93 @@ void vmInnerLoop(FICL_VM *pVM)
     FICL_UNS u;
     CELL c, c2;
     CELL bc;
-    FICL_INT imm;
     FICL_OPCODE opcode;
 
+#if FICL_USE_COMPUTED_GOTO
+#if defined(__GNUC__) || defined(__clang__)
+    #pragma GCC diagnostic push
+    #pragma GCC diagnostic ignored "-Wpedantic"
+#endif
+    enum {
+        VM_DISPATCH_ALL(VM_DT_ENUM)
+        VM_DT_COUNT
+    };
+    VM_DISPATCH_ALL(VM_DT_ASSERT)
+    static_assert((int)VM_DT_COUNT == (int)FICL_OP_COUNT,
+                  "dispatch table size mismatch");
+
+    __extension__ static const void * const dispatchTable[] = {
+        VM_DISPATCH_ALL(VM_DT_ADDR)
+        VM_DT_PAD_BASE
+        VM_DT_PAD_USER
+        VM_DT_PAD_FLOAT
+    };
+    static_assert(sizeof(dispatchTable) / sizeof(dispatchTable[0]) == 256,
+                  "dispatch table must cover all 256 8-bit opcodes");
+
+#undef VM_OP_LABEL
+#undef VM_OP_DISPATCH
+#define VM_OP_LABEL(name) L_FICL_OP_##name:
+#define VM_OP_DISPATCH(lbl) \
+    do { \
+        const void *_next; \
+        bc = *ip++; \
+        opcode = BC_OP(bc); \
+        _next = dispatchTable[opcode]; \
+        FICL_DISPATCH_BARRIER(_next); \
+        goto *_next; \
+    } while (0)
+
+    VM_OP_DISPATCH(OP_CONTINUE);
+
+    VM_OP_CASES_BASE(OP_CONTINUE)
+    VM_OP_CASES_FLOAT(OP_CONTINUE)
+    VM_OP_CASES_USER(OP_CONTINUE)
+    VM_OP_CASES_IP(OP_CONTINUE)
+    VM_OP_CASES_FLIT(OP_CONTINUE)
+    VM_OP_CASES_STEP_BREAK(OP_CONTINUE)
+
+L_FICL_OP_CALL:
+    pWord = (FICL_WORD *)(ip++)->p;
+    pVM->runningWord = pWord;
+    pVM->pStack->sp = dataTop;
+    rStack->sp = returnTop;
+#if FICL_WANT_FLOAT
+    pVM->fStack->sp = floatTop;
+#endif
+    pVM->ip = ip;
+
+    pWord->code(pVM);
+
+    dataTop = pVM->pStack->sp;
+    returnTop = rStack->sp;
+#if FICL_WANT_FLOAT
+    floatTop = pVM->fStack->sp;
+#endif
+    ip = pVM->ip;
+    VM_OP_DISPATCH(OP_CONTINUE);
+
+L_FICL_OP_UNEXPECTED:
+    assert(!"unexpected opcode in inner loop");
+    FICL_UNREACHABLE();
+
+#undef VM_OP_LABEL
+#undef VM_OP_DISPATCH
+#if defined(__GNUC__) || defined(__clang__)
+    #pragma GCC diagnostic pop
+#endif
+#else
     for (;;)
     {
         bc = *ip++;
-        imm = bc.i >> 8;
-        opcode = (FICL_OPCODE)(bc.u & 0xFF);
+        opcode = BC_OP(bc);
 
         VM_OP_SWITCH_INNER(OP_CONTINUE);
 
         pWord = (FICL_WORD *)(ip++)->p;
         pVM->runningWord = pWord;
         pVM->pStack->sp = dataTop;
-        /* pVM->rStack->sp not synced - already accessed directly in operations */
+        rStack->sp = returnTop;
 #if FICL_WANT_FLOAT
         pVM->fStack->sp = floatTop;
 #endif
@@ -1255,7 +1586,7 @@ void vmInnerLoop(FICL_VM *pVM)
         pWord->code(pVM);
 
         dataTop = pVM->pStack->sp;
-        /* returnTop removed - no need to reload */
+        returnTop = rStack->sp;
 #if FICL_WANT_FLOAT
         floatTop = pVM->fStack->sp;
 #endif
@@ -1265,6 +1596,7 @@ void vmInnerLoop(FICL_VM *pVM)
 OP_CONTINUE:
         continue;
     }
+#endif /* FICL_USE_COMPUTED_GOTO */
 }
 
 /**************************************************************************
@@ -1726,7 +2058,7 @@ int isPowerOfTwo(FICL_UNS u)
                         l t o a   &   u l t o a
 **
 **************************************************************************/
-static char *ltoaFactor( FICL_INT value, char *string, int radix )
+static char *ltoaFactor( FICL_UNS value, char *string, int radix )
 {
     char *cp = string;
     int pwr = isPowerOfTwo((FICL_UNS)radix);
@@ -1738,7 +2070,7 @@ static char *ltoaFactor( FICL_INT value, char *string, int radix )
         *cp++ = '0';
     else if (pwr != 0)
     {
-        FICL_UNS v = (FICL_UNS) value;
+        FICL_UNS v = value;
         FICL_UNS mask = ~(~0u << pwr);
         while (v)
         {
@@ -1751,7 +2083,7 @@ static char *ltoaFactor( FICL_INT value, char *string, int radix )
         UNSQR result;
         DPUNS v;
         v.hi = 0;
-        v.lo = (FICL_UNS)value;
+        v.lo = value;
         while (v.lo)
         {
             result = ficlLongDiv(v, (FICL_UNS)radix);
@@ -1768,10 +2100,9 @@ static char *ltoaFactor( FICL_INT value, char *string, int radix )
 char *ficlLtoa( FICL_INT value, char *string, int radix )
 {                               /* convert long to string, any base */
     int isNeg = (value < 0);
-    if (isNeg)
-        value = -value;
+    FICL_UNS uval = isNeg ? ((FICL_UNS)0 - (FICL_UNS)value) : (FICL_UNS)value;
 
-    char *cp = ltoaFactor( value, string, radix );
+    char *cp = ltoaFactor( uval, string, radix );
 
     if (isNeg)
         *cp++ = '-';
@@ -1792,19 +2123,28 @@ char *ficlUltoa(FICL_UNS value, char *string, int radix )
 
 /**************************************************************************
                         s t r i n c m p
-** (jws) simplified the code a bit in hopes of appeasing Purify
+** Case-insensitive ASCII prefix comparison.
 **************************************************************************/
 int strincmp(const char *cp1, const char *cp2, FICL_UNS count)
 {
-    int i = 0;
-
     for (; 0 < count; ++cp1, ++cp2, --count)
     {
-        i = tolower(*cp1) - tolower(*cp2);
-        if (i != 0)
-            return i;
-        else if (*cp1 == '\0')
+        UNS8 c1 = (UNS8)*cp1;
+        UNS8 c2 = (UNS8)*cp2;
+
+        if (c1 != c2)
+        {
+            if ((UNS8)(c1 - 'A') <= (UNS8)('Z' - 'A'))
+                c1 = (UNS8)(c1 | 0x20u);
+            if ((UNS8)(c2 - 'A') <= (UNS8)('Z' - 'A'))
+                c2 = (UNS8)(c2 | 0x20u);
+            if (c1 != c2)
+                return (int)c1 - (int)c2;
+        }
+        else if (c1 == '\0')
+        {
             return 0;
+        }
     }
     return 0;
 }

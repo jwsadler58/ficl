@@ -1107,6 +1107,350 @@ void buildTestInterface(FICL_SYSTEM *pSys)
         dictDelete(dp);
     }
 
+    static void hashLookupSizesTest(void)
+    {
+        static const unsigned sizes[] = { 1, 2, 3, 4, 7, 13, 64, 251, 256 };
+        static const char * const names[] = {
+            "Alpha", "beta", "GAMMA_1", "delta-2",
+            "foo@bar", "foo[bar]", "a/mod", "2swap"
+        };
+        static const char * const queries[] = {
+            "alpha", "BETA", "gamma_1", "DELTA-2",
+            "FOO@BAR", "FOO[BAR]", "A/MOD", "2SWAP"
+        };
+        size_t s;
+        size_t n;
+
+        /* ASCII case-folding boundary checks: '@' vs '`', '[' vs '{' must not fold */
+        {
+            STRINGINFO s1, s2;
+            SI_PSZ(s1, "FooBar");
+            SI_PSZ(s2, "foobar");
+            TEST_ASSERT_EQUAL_UINT16(hashHashCode(s1), hashHashCode(s2));
+            SI_PSZ(s2, "FOOBAR");
+            TEST_ASSERT_EQUAL_UINT16(hashHashCode(s1), hashHashCode(s2));
+
+            TEST_ASSERT_EQUAL_INT(0, strincmp("AbC-09", "aBc-09", 6));
+            TEST_ASSERT_TRUE(strincmp("@", "`", 1) != 0);
+            TEST_ASSERT_TRUE(strincmp("[", "{", 1) != 0);
+            TEST_ASSERT_TRUE(strincmp("abc", "abd", 3) < 0);
+            TEST_ASSERT_TRUE(strincmp("abd", "abc", 3) > 0);
+        }
+
+        for (s = 0; s < sizeof(sizes) / sizeof(sizes[0]); ++s)
+        {
+            FICL_DICT *dp = dictCreateHashed(1024, sizes[s]);
+            FICL_WORD *inserted[sizeof(names) / sizeof(names[0])];
+
+            for (n = 0; n < sizeof(names) / sizeof(names[0]); ++n)
+            {
+                inserted[n] = dictAppendWord(dp, names[n], dummyCode, FW_DEFAULT);
+                TEST_ASSERT_TRUE(inserted[n] != NULL);
+            }
+
+            for (n = 0; n < sizeof(names) / sizeof(names[0]); ++n)
+            {
+                STRINGINFO si;
+                FICL_WORD *found;
+                SI_PSZ(si, queries[n]);
+                found = dictLookup(dp, si);
+                TEST_ASSERT_TRUE(found == inserted[n]);
+            }
+
+            /* Non-matching lookup (including non-alpha ASCII boundary traps) */
+            {
+                STRINGINFO miss;
+                SI_PSZ(miss, "foo`bar");
+                TEST_ASSERT_TRUE(dictLookup(dp, miss) == NULL);
+                SI_PSZ(miss, "foo{bar]");
+                TEST_ASSERT_TRUE(dictLookup(dp, miss) == NULL);
+                SI_PSZ(miss, "missing-word");
+                TEST_ASSERT_TRUE(dictLookup(dp, miss) == NULL);
+            }
+
+            dictDelete(dp);
+        }
+    }
+
+    static void hashZeroBucketsTest(void)
+    {
+        /* C API clamping: dictCreateHashed, dictEmpty, dictCreateWordlist */
+        {
+            FICL_DICT *dp = dictCreateHashed(16, 0);
+            FICL_WORD *w;
+            FICL_HASH *wl;
+            STRINGINFO si;
+
+            TEST_ASSERT_TRUE(dp != NULL);
+            TEST_ASSERT_EQUAL_UINT(1u, dp->pForthWords->size);
+
+            w = dictAppendWord(dp, "alpha", dummyCode, FW_DEFAULT);
+            TEST_ASSERT_TRUE(w != NULL);
+            SI_PSZ(si, "ALPHA");
+            TEST_ASSERT_TRUE(dictLookup(dp, si) == w);
+
+            dictEmpty(dp, 0);
+            TEST_ASSERT_EQUAL_UINT(1u, dp->pForthWords->size);
+            w = dictAppendWord(dp, "beta", dummyCode, FW_DEFAULT);
+            TEST_ASSERT_TRUE(w != NULL);
+            SI_PSZ(si, "beta");
+            TEST_ASSERT_TRUE(dictLookup(dp, si) == w);
+
+            wl = dictCreateWordlist(dp, 0);
+            TEST_ASSERT_TRUE(wl != NULL);
+            TEST_ASSERT_EQUAL_UINT(1u, wl->size);
+
+            wl = dictCreateWordlist(dp, -5);
+            TEST_ASSERT_TRUE(wl != NULL);
+            TEST_ASSERT_EQUAL_UINT(1u, wl->size);
+
+            dictDelete(dp);
+        }
+
+        /* Direct zero-size FICL_HASH guard (no OOB access even under -DNDEBUG) */
+        {
+            FICL_HASH *zeroHash = (FICL_HASH *)ficlMalloc(FICL_HASH_BYTES(0));
+            FICL_WORD dummyWord;
+            STRINGINFO si;
+
+            TEST_ASSERT_TRUE(zeroHash != NULL);
+            zeroHash->link = NULL;
+            zeroHash->name = NULL;
+            zeroHash->size = 0;
+
+            memset(&dummyWord, 0, sizeof(dummyWord));
+            dummyWord.hash = 0x1234;
+            hashInsertWord(zeroHash, &dummyWord);
+
+            SI_PSZ(si, "alpha");
+            TEST_ASSERT_TRUE(hashLookup(zeroHash, si, hashHashCode(si)) == NULL);
+
+            ficlFree(zeroHash);
+        }
+
+        /* Forth 0 ficl-wordlist and -1 ficl-wordlist regression test */
+        {
+            FICL_SYSTEM *pSys = ficlInitSystem(20000);
+            FICL_VM *pVM = ficlNewVM(pSys);
+            int ret;
+
+            ret = ficlEvaluate(pVM,
+                "0 ficl-wordlist dup >search set-current "
+                ": zero-wl-word 123 ; "
+                "zero-wl-word");
+            TEST_ASSERT_EQUAL_INT(VM_OUTOFTEXT, ret);
+            TEST_ASSERT_EQUAL_INT64(123, stackPopINT(pVM->pStack));
+
+            ret = ficlEvaluate(pVM,
+                "-1 ficl-wordlist dup >search set-current "
+                ": neg-wl-word 456 ; "
+                "neg-wl-word");
+            TEST_ASSERT_EQUAL_INT(VM_OUTOFTEXT, ret);
+            TEST_ASSERT_EQUAL_INT64(456, stackPopINT(pVM->pStack));
+
+            ficlTermSystem(pSys);
+        }
+    }
+
+    static void vmDivModEdgeTest(void)
+    {
+        FICL_SYSTEM *pSys = ficlInitSystem(20000);
+        FICL_VM *pVM = ficlNewVM(pSys);
+        int ret;
+
+        /* Compiled colon words exercise vmInnerLoop; direct words exercise vmExecute */
+        ret = ficlEvaluate(pVM,
+            ": c-mod mod ; : c-/mod /mod ; : c-/ / ; : c-*/ */ ; : c-*/mod */mod ;");
+        TEST_ASSERT_EQUAL_INT(VM_OUTOFTEXT, ret);
+
+        /* Symmetric division across all four sign quadrants */
+        {
+            static const struct {
+                FICL_INT a;
+                FICL_INT b;
+                FICL_INT quot;
+                FICL_INT rem;
+            } cases[] = {
+                {  10,   7,  1,  3 },
+                { -10,   7, -1, -3 },
+                {  10,  -7, -1,  3 },
+                { -10,  -7,  1, -3 },
+                {   0,   7,  0,  0 },
+                {   0,  -7,  0,  0 },
+                {  10,  -1, -10, 0 },
+                { -10,  -1,  10, 0 },
+                {   0,  -1,   0, 0 },
+                {  10,   0,  -1, 10 },
+                { -10,   0,   1, -10 },
+                {   0,   0,  -1,  0 },
+                { INTPTR_MAX,  0, -1, INTPTR_MAX },
+                { INTPTR_MIN,  0,  1, INTPTR_MIN },
+                { INTPTR_MAX,  1, INTPTR_MAX,  0 },
+                { INTPTR_MAX, -1, -INTPTR_MAX, 0 },
+                { INTPTR_MAX,  2, INTPTR_MAX / 2, 1 },
+                { INTPTR_MAX, -2, -(INTPTR_MAX / 2), 1 },
+                { INTPTR_MIN,  1, INTPTR_MIN,  0 },
+                { INTPTR_MIN, -1, INTPTR_MIN,  0 },
+                { INTPTR_MIN,  2, INTPTR_MIN / 2, 0 },
+                { INTPTR_MIN, -2, -(INTPTR_MIN / 2), 0 },
+                { INTPTR_MIN,  3, INTPTR_MIN / 3, INTPTR_MIN % 3 },
+                { INTPTR_MIN, -3, INTPTR_MIN / -3, INTPTR_MIN % -3 },
+                { INTPTR_MIN, INTPTR_MIN, 1, 0 },
+                { INTPTR_MAX, INTPTR_MAX, 1, 0 },
+                { INTPTR_MIN, INTPTR_MAX, -1, -1 }
+            };
+            size_t k;
+
+            for (k = 0; k < sizeof(cases) / sizeof(cases[0]); ++k)
+            {
+                /* Compiled MOD */
+                stackPushINT(pVM->pStack, cases[k].a);
+                stackPushINT(pVM->pStack, cases[k].b);
+                ret = ficlEvaluate(pVM, "c-mod");
+                TEST_ASSERT_EQUAL_INT(VM_OUTOFTEXT, ret);
+                TEST_ASSERT_EQUAL_INT64(cases[k].rem, stackPopINT(pVM->pStack));
+
+                /* Compiled /MOD ( -- rem quot ) */
+                stackPushINT(pVM->pStack, cases[k].a);
+                stackPushINT(pVM->pStack, cases[k].b);
+                ret = ficlEvaluate(pVM, "c-/mod");
+                TEST_ASSERT_EQUAL_INT(VM_OUTOFTEXT, ret);
+                TEST_ASSERT_EQUAL_INT64(cases[k].quot, stackPopINT(pVM->pStack));
+                TEST_ASSERT_EQUAL_INT64(cases[k].rem, stackPopINT(pVM->pStack));
+
+                /* Compiled / */
+                stackPushINT(pVM->pStack, cases[k].a);
+                stackPushINT(pVM->pStack, cases[k].b);
+                ret = ficlEvaluate(pVM, "c-/");
+                TEST_ASSERT_EQUAL_INT(VM_OUTOFTEXT, ret);
+                TEST_ASSERT_EQUAL_INT64(cases[k].quot, stackPopINT(pVM->pStack));
+
+                /* Interpreted (vmExecute) /MOD and MOD */
+                stackPushINT(pVM->pStack, cases[k].a);
+                stackPushINT(pVM->pStack, cases[k].b);
+                ret = ficlEvaluate(pVM, "/mod");
+                TEST_ASSERT_EQUAL_INT(VM_OUTOFTEXT, ret);
+                TEST_ASSERT_EQUAL_INT64(cases[k].quot, stackPopINT(pVM->pStack));
+                TEST_ASSERT_EQUAL_INT64(cases[k].rem, stackPopINT(pVM->pStack));
+
+                stackPushINT(pVM->pStack, cases[k].a);
+                stackPushINT(pVM->pStack, cases[k].b);
+                ret = ficlEvaluate(pVM, "mod");
+                TEST_ASSERT_EQUAL_INT(VM_OUTOFTEXT, ret);
+                TEST_ASSERT_EQUAL_INT64(cases[k].rem, stackPopINT(pVM->pStack));
+
+                stackPushINT(pVM->pStack, cases[k].a);
+                stackPushINT(pVM->pStack, cases[k].b);
+                ret = ficlEvaluate(pVM, "/");
+                TEST_ASSERT_EQUAL_INT(VM_OUTOFTEXT, ret);
+                TEST_ASSERT_EQUAL_INT64(cases[k].quot, stackPopINT(pVM->pStack));
+            }
+        }
+
+        /* Compiled star-slash and star-slash-mod with 128-bit intermediate product */
+        stackPushINT(pVM->pStack, INTPTR_MAX);
+        stackPushINT(pVM->pStack, 4);
+        stackPushINT(pVM->pStack, 4);
+        ret = ficlEvaluate(pVM, "c-*/");
+        TEST_ASSERT_EQUAL_INT(VM_OUTOFTEXT, ret);
+        TEST_ASSERT_EQUAL_INT64(INTPTR_MAX, stackPopINT(pVM->pStack));
+
+        stackPushINT(pVM->pStack, INTPTR_MIN);
+        stackPushINT(pVM->pStack, INTPTR_MIN);
+        stackPushINT(pVM->pStack, INTPTR_MIN);
+        ret = ficlEvaluate(pVM, "c-*/mod");
+        TEST_ASSERT_EQUAL_INT(VM_OUTOFTEXT, ret);
+        TEST_ASSERT_EQUAL_INT64(INTPTR_MIN, stackPopINT(pVM->pStack));
+        TEST_ASSERT_EQUAL_INT64(0, stackPopINT(pVM->pStack));
+
+        /* Divide-by-zero parity for star-slash, star-slash-mod, and um/mod */
+        ret = ficlEvaluate(pVM, "10 1 0 c-*/");
+        TEST_ASSERT_EQUAL_INT(VM_OUTOFTEXT, ret);
+        TEST_ASSERT_EQUAL_INT64(-1, stackPopINT(pVM->pStack));
+
+        ret = ficlEvaluate(pVM, "10 1 0 */");
+        TEST_ASSERT_EQUAL_INT(VM_OUTOFTEXT, ret);
+        TEST_ASSERT_EQUAL_INT64(-1, stackPopINT(pVM->pStack));
+
+        ret = ficlEvaluate(pVM, "-10 1 0 c-*/mod");
+        TEST_ASSERT_EQUAL_INT(VM_OUTOFTEXT, ret);
+        TEST_ASSERT_EQUAL_INT64(1, stackPopINT(pVM->pStack));
+        TEST_ASSERT_EQUAL_INT64(-10, stackPopINT(pVM->pStack));
+
+        ret = ficlEvaluate(pVM, "42 0 0 um/mod");
+        TEST_ASSERT_EQUAL_INT(VM_OUTOFTEXT, ret);
+        TEST_ASSERT_EQUAL_UINT64(~(FICL_UNS)0, stackPopUNS(pVM->pStack));
+        TEST_ASSERT_EQUAL_UINT64(42, stackPopUNS(pVM->pStack));
+
+        ficlTermSystem(pSys);
+    }
+
+#if FICL_ROBUST > 1
+    static void vmQuietOut(FICL_VM *pVM, const char *text, bool fNewline)
+    {
+        FICL_IGNORE(pVM);
+        FICL_IGNORE(text);
+        FICL_IGNORE(fNewline);
+    }
+
+    static void vmStackBoundsTest(void)
+    {
+        FICL_SYSTEM *pSys = ficlInitSystem(20000);
+        FICL_VM *pVM = vmCreate(NULL, 8, 32);
+        int ret;
+
+        pVM->pSys = pSys;
+        pVM->link = pSys->vmList;
+        pSys->vmList = pVM;
+        vmSetTextOut(pVM, vmQuietOut);
+
+        ret = ficlEvaluate(pVM,
+            ": u-drop drop ; : u-add + ; : u-rot rot ; "
+            ": fill-exact 0 do 1 loop ; "
+            ": push-one 42 ; : dup-top dup ; : two-dup 2dup ;");
+        TEST_ASSERT_EQUAL_INT(VM_OUTOFTEXT, ret);
+
+        /* Underflow checks for pop == 1, pop == 2, pop == 3 */
+        ret = ficlEvaluate(pVM, "u-drop");
+        TEST_ASSERT_EQUAL_INT(VM_ERREXIT, ret);
+        TEST_ASSERT_EQUAL_INT(0, stackDepth(pVM->pStack));
+
+        ret = ficlEvaluate(pVM, "1 u-add");
+        TEST_ASSERT_EQUAL_INT(VM_ERREXIT, ret);
+        TEST_ASSERT_EQUAL_INT(0, stackDepth(pVM->pStack));
+
+        ret = ficlEvaluate(pVM, "1 2 u-rot");
+        TEST_ASSERT_EQUAL_INT(VM_ERREXIT, ret);
+        TEST_ASSERT_EQUAL_INT(0, stackDepth(pVM->pStack));
+
+        /* Exact fill to capacity (8 cells) must succeed */
+        ret = ficlEvaluate(pVM, "8 fill-exact");
+        TEST_ASSERT_EQUAL_INT(VM_OUTOFTEXT, ret);
+        TEST_ASSERT_EQUAL_INT(8, stackDepth(pVM->pStack));
+
+        /* Overflow by +1 via LIT and DUP at exact capacity */
+        ret = ficlEvaluate(pVM, "push-one");
+        TEST_ASSERT_EQUAL_INT(VM_ERREXIT, ret);
+        TEST_ASSERT_EQUAL_INT(0, stackDepth(pVM->pStack));
+
+        ret = ficlEvaluate(pVM, "8 fill-exact dup-top");
+        TEST_ASSERT_EQUAL_INT(VM_ERREXIT, ret);
+        TEST_ASSERT_EQUAL_INT(0, stackDepth(pVM->pStack));
+
+        /* Overflow by +2 via 2DUP when only 1 free cell remains */
+        ret = ficlEvaluate(pVM, "7 fill-exact two-dup");
+        TEST_ASSERT_EQUAL_INT(VM_ERREXIT, ret);
+        TEST_ASSERT_EQUAL_INT(0, stackDepth(pVM->pStack));
+
+        /* Return-stack sync + CATCH recovery on underflow */
+        ret = ficlEvaluate(pVM, ": try-catch ['] u-drop catch ; try-catch");
+        TEST_ASSERT_EQUAL_INT(VM_OUTOFTEXT, ret);
+        TEST_ASSERT_EQUAL_INT(VM_ERREXIT, stackPopINT(pVM->pStack));
+
+        ficlTermSystem(pSys);
+    }
+#endif /* FICL_ROBUST > 1 */
+
 #if FICL_WANT_INTERRUPT
     /* vmInterruptBeginAgainTest - interrupt a BEGIN AGAIN loop via vmInterrupt */
     static void vmInterruptBeginAgainTest(void)
@@ -1716,6 +2060,12 @@ int main(int argc, char **argv)
         RUN_TEST(wordAppendBodyTest);
         RUN_TEST(hashLayoutTest);
         RUN_TEST(hashCreateTest);
+        RUN_TEST(hashLookupSizesTest);
+        RUN_TEST(hashZeroBucketsTest);
+        RUN_TEST(vmDivModEdgeTest);
+#if FICL_ROBUST > 1
+        RUN_TEST(vmStackBoundsTest);
+#endif
 #if FICL_WANT_INTERRUPT
         RUN_TEST(vmInterruptBeginAgainTest);
         RUN_TEST(vmInterruptDoLoopTest);

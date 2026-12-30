@@ -79,6 +79,76 @@ static void ficlLongDivTestCase(DPUNS dividend, FICL_UNS divisor, UNSQR expected
     }
 }
 
+/* Portable bit-by-bit reference implementations used as an oracle for
+** ficlLongMul() and ficlLongDiv() (including 128-bit accelerated paths). */
+static DPUNS refLongMul(FICL_UNS x, FICL_UNS y)
+{
+    DPUNS result;
+    const size_t bits = sizeof(FICL_UNS) * CHAR_BIT;
+    const size_t half = bits / 2;
+    const FICL_UNS mask = ~((~(FICL_UNS)0) << half);
+    FICL_UNS x0 = x & mask;
+    FICL_UNS x1 = x >> half;
+    FICL_UNS y0 = y & mask;
+    FICL_UNS y1 = y >> half;
+    FICL_UNS p00 = x0 * y0;
+    FICL_UNS p01 = x0 * y1;
+    FICL_UNS p10 = x1 * y0;
+    FICL_UNS p11 = x1 * y1;
+    FICL_UNS mid = (p00 >> half) + (p01 & mask) + (p10 & mask);
+
+    result.lo = ((mid & mask) << half) | (p00 & mask);
+    result.hi = p11 + (p01 >> half) + (p10 >> half) + (mid >> half);
+    return result;
+}
+
+static UNSQR refLongDiv(DPUNS q, FICL_UNS y)
+{
+    UNSQR result;
+    const size_t bits = sizeof(FICL_UNS) * CHAR_BIT;
+    const int total = (int)(bits * 2);
+    DPUNS rem = { 0, 0 };
+    FICL_UNS quot = 0;
+
+    for (int i = total - 1; i >= 0; --i)
+    {
+        FICL_UNS bit;
+        if (i >= (int)bits)
+            bit = (q.hi >> (i - (int)bits)) & (FICL_UNS)1;
+        else
+            bit = (q.lo >> i) & (FICL_UNS)1;
+
+        {
+            FICL_UNS carry = rem.lo >> (bits - 1);
+            rem.lo = (rem.lo << 1) | bit;
+            rem.hi = (rem.hi << 1) | carry;
+        }
+
+        if (rem.hi != 0 || rem.lo >= y)
+        {
+            FICL_UNS oldlo = rem.lo;
+            rem.lo -= y;
+            rem.hi -= (oldlo < y) ? 1u : 0u;
+            if (i < (int)bits)
+                quot |= ((FICL_UNS)1 << i);
+        }
+    }
+
+    result.quot = quot;
+    result.rem  = rem.lo;
+    return result;
+}
+
+static uint64_t nextRand64(uint64_t *state)
+{
+    uint64_t x = *state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    return x;
+}
+
 
 void dpmUnitTest(void)
 {
@@ -313,6 +383,180 @@ void dpmUnitTest(void)
                 (DPUNS){ .hi = 1, .lo = 1 },
                 3,
                 (UNSQR){ .quot = (FICL_UNS)0x5555555555555555ULL, .rem = 2 });
+        }
+    }
+
+    TEST_MESSAGE("***** Testing ficlLongMul/Div oracle parity *****");
+    {
+        const FICL_UNS max = (FICL_UNS)~(FICL_UNS)0;
+        const int wordBits = (int)(sizeof(FICL_UNS) * CHAR_BIT);
+        const FICL_UNS halfBit = (FICL_UNS)1 << (wordBits / 2);
+        const FICL_UNS hiBit = (FICL_UNS)1 << (wordBits - 1);
+        const FICL_UNS edges[] = {
+            0, 1, 2, 3, 7, 13,
+            halfBit - 1, halfBit, halfBit + 1,
+            hiBit - 1, hiBit, hiBit + 1,
+            max - 2, max - 1, max
+        };
+        const size_t nEdges = sizeof(edges) / sizeof(edges[0]);
+        uint64_t rng = 0x9E3779B97F4A7C15ULL;
+
+        for (size_t i = 0; i < nEdges; ++i)
+        {
+            for (size_t j = 0; j < nEdges; ++j)
+            {
+                DPUNS got = ficlLongMul(edges[i], edges[j]);
+                DPUNS ref = refLongMul(edges[i], edges[j]);
+                TEST_ASSERT_EQUAL_UINT64_MESSAGE(ref.hi, got.hi, "Oracle Mul Hi");
+                TEST_ASSERT_EQUAL_UINT64_MESSAGE(ref.lo, got.lo, "Oracle Mul Lo");
+
+                {
+                    DPUNS num;
+                    UNSQR qgot;
+                    UNSQR qref;
+
+                    num.hi = edges[i];
+                    num.lo = edges[(i + j) % nEdges];
+                    qgot = ficlLongDiv(num, edges[j]);
+                    qref = refLongDiv(num, edges[j]);
+                    TEST_ASSERT_EQUAL_UINT64_MESSAGE(qref.quot, qgot.quot, "Oracle Div Edge Quot");
+                    TEST_ASSERT_EQUAL_UINT64_MESSAGE(qref.rem, qgot.rem, "Oracle Div Edge Rem");
+                }
+            }
+        }
+
+        for (int k = 0; k < 512; ++k)
+        {
+            FICL_UNS a = (FICL_UNS)nextRand64(&rng);
+            FICL_UNS b = (FICL_UNS)nextRand64(&rng);
+            FICL_UNS d = (FICL_UNS)nextRand64(&rng);
+            DPUNS mgot;
+            DPUNS mref;
+            DPUNS num;
+            UNSQR dgot;
+            UNSQR dref;
+
+            if (d == 0)
+                d = 1;
+
+            mgot = ficlLongMul(a, b);
+            mref = refLongMul(a, b);
+            TEST_ASSERT_EQUAL_UINT64_MESSAGE(mref.hi, mgot.hi, "Rand Mul Hi");
+            TEST_ASSERT_EQUAL_UINT64_MESSAGE(mref.lo, mgot.lo, "Rand Mul Lo");
+
+            /* Mix q.hi == 0, non-overflowing (q.hi < d), and overflowing (q.hi >= d) */
+            num.hi = (k % 3 == 0) ? 0 : ((k % 3 == 1) ? (a % d) : a);
+            num.lo = b;
+            dgot = ficlLongDiv(num, d);
+            dref = refLongDiv(num, d);
+            TEST_ASSERT_EQUAL_UINT64_MESSAGE(dref.quot, dgot.quot, "Rand Div Quot");
+            TEST_ASSERT_EQUAL_UINT64_MESSAGE(dref.rem, dgot.rem, "Rand Div Rem");
+        }
+    }
+
+    TEST_MESSAGE("***** Testing signed DP math edge cases *****");
+    {
+        DPINT d;
+        INTQR qr;
+
+        /* Symmetric division sign table */
+        d.lo = 10; dpmExtendI(d);
+        qr = dpmSymmetricDivI(d, 7);
+        TEST_ASSERT_EQUAL_INT64(1, qr.quot);
+        TEST_ASSERT_EQUAL_INT64(3, qr.rem);
+
+        d.lo = -10; dpmExtendI(d);
+        qr = dpmSymmetricDivI(d, 7);
+        TEST_ASSERT_EQUAL_INT64(-1, qr.quot);
+        TEST_ASSERT_EQUAL_INT64(-3, qr.rem);
+
+        d.lo = 10; dpmExtendI(d);
+        qr = dpmSymmetricDivI(d, -7);
+        TEST_ASSERT_EQUAL_INT64(-1, qr.quot);
+        TEST_ASSERT_EQUAL_INT64(3, qr.rem);
+
+        d.lo = -10; dpmExtendI(d);
+        qr = dpmSymmetricDivI(d, -7);
+        TEST_ASSERT_EQUAL_INT64(1, qr.quot);
+        TEST_ASSERT_EQUAL_INT64(-3, qr.rem);
+
+        /* INTPTR_MIN edge cases (no signed overflow UB) */
+        d.lo = INTPTR_MIN; dpmExtendI(d);
+        qr = dpmSymmetricDivI(d, 1);
+        TEST_ASSERT_EQUAL_INT64(INTPTR_MIN, qr.quot);
+        TEST_ASSERT_EQUAL_INT64(0, qr.rem);
+
+        qr = dpmSymmetricDivI(d, -1);
+        TEST_ASSERT_EQUAL_INT64(INTPTR_MIN, qr.quot);
+        TEST_ASSERT_EQUAL_INT64(0, qr.rem);
+
+        qr = dpmSymmetricDivI(d, INTPTR_MIN);
+        TEST_ASSERT_EQUAL_INT64(1, qr.quot);
+        TEST_ASSERT_EQUAL_INT64(0, qr.rem);
+
+        qr = dpmFlooredDivI(d, INTPTR_MIN);
+        TEST_ASSERT_EQUAL_INT64(1, qr.quot);
+        TEST_ASSERT_EQUAL_INT64(0, qr.rem);
+
+        d = dpmMulI(INTPTR_MIN, INTPTR_MIN);
+        qr = dpmSymmetricDivI(d, INTPTR_MIN);
+        TEST_ASSERT_EQUAL_INT64(INTPTR_MIN, qr.quot);
+        TEST_ASSERT_EQUAL_INT64(0, qr.rem);
+
+        qr = dpmFlooredDivI(d, INTPTR_MIN);
+        TEST_ASSERT_EQUAL_INT64(INTPTR_MIN, qr.quot);
+        TEST_ASSERT_EQUAL_INT64(0, qr.rem);
+
+        /* Divide-by-zero deterministic parity with portable bit-by-bit ficlLongDiv */
+        {
+            const FICL_UNS max = ~(FICL_UNS)0;
+            UNSQR uqr;
+
+            uqr = ficlLongDiv((DPUNS){ .hi = 0, .lo = 42 }, 0);
+            TEST_ASSERT_EQUAL_UINT64(max, uqr.quot);
+            TEST_ASSERT_EQUAL_UINT64(42, uqr.rem);
+
+            uqr = ficlLongDiv((DPUNS){ .hi = 0, .lo = 0 }, 0);
+            TEST_ASSERT_EQUAL_UINT64(max, uqr.quot);
+            TEST_ASSERT_EQUAL_UINT64(0, uqr.rem);
+
+            uqr = ficlLongDiv((DPUNS){ .hi = 1, .lo = 42 }, 0);
+            TEST_ASSERT_EQUAL_UINT64(max, uqr.quot);
+            TEST_ASSERT_EQUAL_UINT64(42, uqr.rem);
+
+            uqr = ficlLongDiv((DPUNS){ .hi = max, .lo = max }, 0);
+            TEST_ASSERT_EQUAL_UINT64(max, uqr.quot);
+            TEST_ASSERT_EQUAL_UINT64(max, uqr.rem);
+
+            d.lo = 10; dpmExtendI(d);
+            qr = dpmSymmetricDivI(d, 0);
+            TEST_ASSERT_EQUAL_INT64(-1, qr.quot);
+            TEST_ASSERT_EQUAL_INT64(10, qr.rem);
+
+            d.lo = -10; dpmExtendI(d);
+            qr = dpmSymmetricDivI(d, 0);
+            TEST_ASSERT_EQUAL_INT64(1, qr.quot);
+            TEST_ASSERT_EQUAL_INT64(-10, qr.rem);
+
+            d.lo = 0; dpmExtendI(d);
+            qr = dpmSymmetricDivI(d, 0);
+            TEST_ASSERT_EQUAL_INT64(-1, qr.quot);
+            TEST_ASSERT_EQUAL_INT64(0, qr.rem);
+
+            d.lo = INTPTR_MIN; dpmExtendI(d);
+            qr = dpmSymmetricDivI(d, 0);
+            TEST_ASSERT_EQUAL_INT64(1, qr.quot);
+            TEST_ASSERT_EQUAL_INT64(INTPTR_MIN, qr.rem);
+
+            d.lo = 10; dpmExtendI(d);
+            qr = dpmFlooredDivI(d, 0);
+            TEST_ASSERT_EQUAL_INT64(-1, qr.quot);
+            TEST_ASSERT_EQUAL_INT64(10, qr.rem);
+
+            d.lo = -10; dpmExtendI(d);
+            qr = dpmFlooredDivI(d, 0);
+            TEST_ASSERT_EQUAL_INT64(0, qr.quot);
+            TEST_ASSERT_EQUAL_INT64(-10, qr.rem);
         }
     }
 }

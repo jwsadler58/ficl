@@ -56,10 +56,34 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
-#include <ctype.h>
 #include "ficl.h"
 
 static char *dictCopyName(FICL_DICT *pDict, STRINGINFO si);
+
+static inline UNS8 hashFoldAscii(UNS8 c)
+{
+    return (UNS8)(c | (((UNS8)(c - 'A') <= (UNS8)('Z' - 'A')) ? 0x20u : 0u));
+}
+
+static inline bool hashNameMatch(const char *cp1, const char *cp2, FICL_UNS count)
+{
+    for (; count > 0; ++cp1, ++cp2, --count)
+    {
+        UNS8 c1 = (UNS8)*cp1;
+        UNS8 c2 = (UNS8)*cp2;
+
+        if (c1 != c2)
+        {
+            if (hashFoldAscii(c1) != hashFoldAscii(c2))
+                return false;
+        }
+        else if (c1 == '\0')
+        {
+            return true;
+        }
+    }
+    return true;
+}
 
 /**************************************************************************
                         d i c t A b o r t D e f i n i t i o n
@@ -93,13 +117,10 @@ void dictAbortDefinition(FICL_DICT *pDict)
 **************************************************************************/
 void *alignPtr(void *ptr)
 {
-    const char *cp;
-    CELL c;
-    cp = (const char *)ptr + CELL_ALIGN_ADD;
-    c.p = (void *)cp;
-    c.u = c.u & (~CELL_ALIGN_ADD);
-    ptr = (CELL *)c.p;
-    return ptr;
+    uintptr_t addr = (uintptr_t)ptr;
+
+    addr = (addr + (uintptr_t)CELL_ALIGN_ADD) & ~(uintptr_t)CELL_ALIGN_ADD;
+    return (void *)addr;
 }
 
 
@@ -442,6 +463,9 @@ FICL_DICT  *dictCreateHashed(unsigned nCells, unsigned nHash)
     FICL_DICT *pDict;
     size_t nAlloc;
 
+    if (nHash == 0)
+        nHash = 1;
+
     nAlloc = sizeof (FICL_DICT) + nCells * sizeof (CELL)
            + FICL_HASH_BYTES(nHash);
 
@@ -462,11 +486,14 @@ FICL_HASH *dictCreateWordlist(FICL_DICT *dp, int nBuckets)
 {
     FICL_HASH *pHash;
 
+    if (nBuckets < 1)
+        nBuckets = 1;
+
     dictAlign(dp);
     pHash    = (FICL_HASH *)dp->here;
     dictAllot(dp, FICL_HASH_BYTES(nBuckets));
 
-    pHash->size = nBuckets;
+    pHash->size = (unsigned)nBuckets;
     hashReset(pHash);
     return pHash;
 }
@@ -492,6 +519,9 @@ void dictDelete(FICL_DICT *pDict)
 void dictEmpty(FICL_DICT *pDict, unsigned nHash)
 {
     FICL_HASH *pHash;
+
+    if (nHash == 0)
+        nHash = 1;
 
     pDict->here = pDict->dict;
 
@@ -812,7 +842,7 @@ void hashForget(FICL_HASH *pHash, const void *where)
 UNS16 hashHashCode(STRINGINFO si)
 {
     /* hashPJW */
-    UNS8 *cp;
+    const UNS8 *cp;
     UNS16 code = (UNS16)si.count;
     UNS16 shift = 0;
 
@@ -820,9 +850,9 @@ UNS16 hashHashCode(STRINGINFO si)
         return 0;
 
     /* changed to run without errors under Purify -- lch */
-    for (cp = (UNS8 *)si.cp; si.count && *cp; cp++, si.count--)
+    for (cp = (const UNS8 *)si.cp; si.count && *cp; cp++, si.count--)
     {
-        code = (UNS16)((code << 4) + tolower(*cp));
+        code = (UNS16)((code << 4) + hashFoldAscii(*cp));
         shift = (UNS16)(code & 0xf000);
         if (shift)
         {
@@ -872,16 +902,16 @@ static const UNS8 PearsonTable[256] = {
 
 UNS16 hashHashCode(STRINGINFO si)
 {
-    UNS16 len = si.count;
-    UNS8 *cp = (UNS8 *)si.cp;
+    FICL_UNS len = si.count;
+    const UNS8 *cp = (const UNS8 *)si.cp;
 
     if (len == 0)
         return 0;
 
-    UNS8 h = PearsonTable[tolower(*cp++)];
+    UNS8 h = PearsonTable[hashFoldAscii(*cp++)];
     while (--len > 0)
     {
-        h = PearsonTable[h ^ tolower(*cp++)];
+        h = PearsonTable[h ^ hashFoldAscii(*cp++)];
     }
 
     return h;
@@ -897,17 +927,22 @@ UNS16 hashHashCode(STRINGINFO si)
 void hashInsertWord(FICL_HASH *pHash, FICL_WORD *pFW)
 {
     FICL_WORD **pList;
+    unsigned size;
 
     assert(pHash);
     assert(pFW);
 
-    if (pHash->size == 1)
+    size = pHash->size;
+    if (FICL_UNLIKELY(size == 0u))
+        return;
+
+    if (FICL_UNLIKELY((size & (size - 1u)) != 0u))
     {
-        pList = pHash->table;
+        pList = pHash->table + (pFW->hash % size);
     }
     else
     {
-        pList = pHash->table + (pFW->hash % pHash->size);
+        pList = pHash->table + (pFW->hash & (size - 1u));
     }
 
     pFW->link = *pList;
@@ -936,12 +971,19 @@ FICL_WORD *hashLookup(FICL_HASH *pHash, STRINGINFO si, UNS16 hashCode)
 
     for (; pHash != NULL; pHash = pHash->link)
     {
-        hashIdx = (UNS16)(hashCode % pHash->size);
+        unsigned size = pHash->size;
+        if (FICL_UNLIKELY(size == 0u))
+            continue;
+
+        if (FICL_UNLIKELY((size & (size - 1u)) != 0u))
+            hashIdx = (UNS16)(hashCode % size);
+        else
+            hashIdx = (UNS16)(hashCode & (size - 1u));
 
         for (pFW = pHash->table[hashIdx]; pFW; pFW = pFW->link)
         {
-            if ( (pFW->nName == si.count)
-                && (!strincmp(si.cp, pFW->name, nCmp)) )
+            if ((pFW->nName == si.count)
+                && hashNameMatch(si.cp, pFW->name, nCmp))
                 return pFW;
 #if FICL_ROBUST
             assert(pFW != pFW->link);
